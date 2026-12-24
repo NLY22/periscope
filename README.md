@@ -90,9 +90,9 @@ Periscope 解决两个核心问题：
 | **免 Key 公网检索** | DuckDuckGo 首选检索、自然语言长句清洗（Query cleaning）、跨语言技术术语桥（中英对齐）、DeepSeek 自动备选兜底、前排结果正文自适应快速水化（Fulltext hydration） | `periscope/search/` |
 | **12+ 平台深层讨论直采** | HN（话题/嵌套回复树）、GitHub（正文至多 30,000 字+评论并行）、V2EX、Stack Overflow、B 站（CC 字幕层）、知乎（子评论页）、微博（独立回复分页与乱序树重建）、小红书（持久浏览器会话）、抖音、CSDN、掘金、快手（验证码感知终止） | `periscope/collection/catalog/`、`src/scrapers/` |
 | **自主爬虫与附件抽取** | `--crawl` 与 `--crawl-seeds` 跟进页面与 Sitemap；结构化抽取 DOCX（段落/表格顺序）、XLSX（工作表/行号/坐标）、PDF 附件并标注 complete/partial 覆盖度；支持公开 GET 表单参数化查询 | `periscope/collection/crawling/` |
-| **交互式深度调查工作区** | Web 面板与 MCP 共用本地调查服务：多轮追问、停止、流式进度、历史轮次回放、带固定证据版本锚点引用的简答生成，支持跨轮次复用前序高可信证据 | `periscope/investigation/`、`src/web/` |
+| **交互式深度调查工作区** | Web 面板与 MCP 共用本地调查服务：多轮追问、停止、流式进度、历史轮次回放、带固定证据版本锚点引用的简答生成，支持跨轮次复用前序高可信证据 | `periscope/investigations/`、`src/web/` |
 | **证据分层与条目可信度** | 严格类型化区分 `primary`（作者亲写，可承载声明）与 `community`（社区讨论，仅作线索）；可拆解的 trust 特征与打分（源先验、实体核验、新鲜度、来源方式） | `src/models.py`、`src/corpus/sections.py`、`src/corpus/trust.py` |
-| **证据语料库与重放账本** | SQLite + FTS5 + SimHash 聚簇；公开网页与调查资料按批落日志、建立对象/版本与观察记录，崩溃重启后支持重放恢复 | `src/corpus/store.py`、`periscope/collection/journal/` |
+| **证据语料库与重放账本** | SQLite + FTS5 + SimHash 聚簇；公开网页与调查资料按批落日志、建立对象/版本与观察记录，崩溃重启后支持重放恢复 | `src/corpus/store.py`、`periscope/evidence/` |
 | **原子声明核查** | 高分条目蒸馏为原子声明，关联证据库、计算独立信源计数（Noisy-OR 聚合）、矛盾判定（`contested`） | `src/analysis/claims.py`、`src/corpus/citations.py` |
 | **智能画像日报** | 4 种内置 Profile、分类配额、双语生成；支持邮件、Webhook（飞书/钉钉/Slack/Discord）与微信投递 | `src/ai/`、`src/orchestrator.py`、`src/services/` |
 | **三端工具链集成** | 包含 7 个 Console Scripts 命令行工具；FastAPI 三栏式 Web 面板；标准 stdio MCP 服务（注册 36 个工具） | `periscope/cli/`、`src/web/`、`src/mcp/` |
@@ -167,6 +167,14 @@ Periscope 解决两个核心问题：
 ```bash
 uv run periscope-topic --topic "固态电池量产进度" --speed normal
 ```
+
+需要**直接得到答案**而不只是一列资料时，用同一条链路的问答入口：
+
+```bash
+uv run periscope-ask "2027考研"
+```
+
+它检索后把证据交给模型，输出一段带 `[1][2]` 行内引用的直答，并在末尾列出所用来源（标题 / 域名 / 日期 / 链接）。引用不存在的编号会被剥除，模型完全失败时仍打印检索到的原始结果。
 * 自动清洗长句查询，中英术语双向拓展；
 * 支持 `--crawl` 自动跟进页面及附件；
 * 结果保存为版本化观察记录，支持跨轮次复用高可信证据。
@@ -239,6 +247,7 @@ uv run python scripts/import_corpus.py --file data/export.example.json --data-di
 |---|---|---|
 | `periscope` | 主流水线运行（采集、分析、简报、投递） | `uv run periscope --hours 24` |
 | `periscope-topic` | 话题检索与深采调查 CLI | `uv run periscope-topic --topic "人形机器人" --speed normal` |
+| `periscope-ask` | 一问一答：检索后直接生成带行内引用的答案（Perplexity 式） | `uv run periscope-ask "2027考研"` |
 | `periscope-web` | 启动本地 Web 面板（三栏界面与深度调查工作区） | `uv run periscope-web --data-dir data` |
 | `periscope-mcp` | 启动标准 stdio MCP 协议服务（注册 36 个工具） | `uv run periscope-mcp` |
 | `periscope-wizard` | 交互式生成配置向导 | `uv run periscope-wizard` |
@@ -266,7 +275,10 @@ uv run python scripts/import_corpus.py --file data/export.example.json --data-di
 
 ## 支持的数据源与深采矩阵
 
-### 1. 深度采集平台与专项适配（12+）
+### 1. 深度采集平台与专项适配（12+，其中快手仅到检索探测）
+
+下列平台都能取到讨论内容，**快手例外**：它只做到检索探测与验证码状态识别，详情与评论尚未实现（逐项证据见[12 平台深采验收](docs/platform-deep-collection-matrix.md)）。
+
 - **Hacker News**：关键词话题发现、热门帖子、嵌套回复树及父子关系重建；
 - **GitHub**：Issue / PR 详情（至多 30,000 字）与评论树并行采集；
 - **V2EX**：节点主题、热门帖、嵌套回复树与版本覆盖状态记录；
@@ -277,7 +289,7 @@ uv run python scripts/import_corpus.py --file data/export.example.json --data-di
 - **小红书**：基于持久化浏览器会话展开笔记正文与子评论页；
 - **抖音**：滚动加载根评论与回复分页控件触发；
 - **CSDN / 掘金**：技术文章与评论提取；
-- **快手**：检索探测与验证码状态识别感知。
+- **快手**：仅检索探测与验证码状态识别感知，详情与评论未实现。
 
 ### 2. 标准资讯与订阅数据源
 - **RSS / Atom**：全网任意标准 RSS/Atom 源，带全文正文抽取；
@@ -364,8 +376,10 @@ docker compose up -d periscope-web
 periscope/
 ├── periscope/                # 现代核心业务架构
 │   ├── cli/topic.py          # periscope-topic 命令适配
-│   ├── collection/           # 采集架构：catalog/、crawling/、journal/、transport/
-│   ├── investigation/        # 深度调查与版本化证据重放引擎
+│   ├── collection/           # 采集架构：catalog/、crawling/、platforms/、strategies/、transport/
+│   ├── evidence/             # 证据版本日志与快照回填
+│   ├── investigations/       # 深度调查编排、证据复用与回答生成
+│   ├── operations/           # 入库、回填、正文抓取与产物整理
 │   ├── runtime/              # 跨平台环境与路径管理
 │   ├── search/               # 公网免Key检索、清洗、跨语言桥与正文补全
 │   └── topics/               # 话题检索多层编排 (layers/service)

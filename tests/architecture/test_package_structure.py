@@ -223,3 +223,28 @@ c.close()
     proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
                           capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+#: Source trees that must stay byte-clean. `tests/` is included because a BOM
+#: there is the same failure one level later.
+_SOURCES = ("src", "periscope", "tests", "scripts", "tools", "core", "collectors", "probes")
+
+
+def test_no_python_source_carries_a_byte_order_mark() -> None:
+    """A UTF-8 BOM is invisible in every editor and fatal to `import`.
+
+    Hit while mutation-testing a fix: `Set-Content -Encoding utf8` in PowerShell
+    wrote a BOM, and the next full run failed with
+    `SyntaxError: invalid non-printable character U+FEFF` in three unrelated
+    boundary tests. Nothing in the suite would have caught it before that, and
+    the message points at a test file rather than the file that was edited.
+    """
+    offenders = []
+    for tree in _SOURCES:
+        for path in (ROOT / tree).rglob("*.py"):
+            if "__pycache__" in path.parts:
+                continue
+            with path.open("rb") as handle:
+                if handle.read(3) == b"\xef\xbb\xbf":
+                    offenders.append(path.relative_to(ROOT).as_posix())
+    assert not offenders, f"Python sources start with a UTF-8 BOM: {offenders}"

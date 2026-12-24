@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
 from src.models import TwitterConfig
 from src.scrapers.twitter import TwitterScraper
@@ -282,6 +283,51 @@ def test_iso_date_fallback(monkeypatch):
     result = asyncio.run(TwitterScraper(_make_config(), client).fetch(since))
     asyncio.run(client.aclose())
     assert len(result) == 1
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        # What Apify actors actually return: `Z` suffix, with and without
+        # fractional seconds. The parse used to go through
+        # `dateutil.parser.isoparse`; `datetime.fromisoformat` has to accept the
+        # same shapes or a real feed silently loses every tweet.
+        "2026-01-15T10:30:00Z",
+        "2026-01-15T10:30:00.000Z",
+        "2026-01-15T10:30:00.123456Z",
+        "2026-01-15T10:30:00+00:00",
+    ],
+)
+def test_iso_fallback_accepts_every_shape_an_actor_returns(monkeypatch, created_at):
+    """The fallback is the only path for a non-`strftime` timestamp.
+
+    Anchored to a fixed date and a `since` before it, so the assertion is about
+    parsing rather than about the clock.
+    """
+    monkeypatch.setenv("APIFY_TOKEN", "test_token")
+    since = datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc)
+    tweet = _tweet("88", created_at=created_at)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/runs" in request.url.path and request.method == "POST":
+            return httpx.Response(200, json=_run_resp())
+        if "/actor-runs/" in request.url.path:
+            return httpx.Response(200, json=_status_resp())
+        if "/datasets/" in request.url.path:
+            return httpx.Response(200, json=[tweet])
+        raise AssertionError(f"Unexpected: {request.url}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    result = asyncio.run(TwitterScraper(_make_config(), client).fetch(since))
+    asyncio.run(client.aclose())
+
+    assert len(result) == 1, f"{created_at!r} was dropped by the date parser"
+    parsed = result[0].published_at
+    # Compared to the second: sub-second precision is preserved when present
+    # (`.123456Z`) and zero when absent, and neither is this test's subject.
+    assert parsed.replace(microsecond=0) == datetime(
+        2026, 1, 15, 10, 30, tzinfo=timezone.utc
+    ), f"{created_at!r} parsed to {parsed}"
 
 
 def test_url_constructed_when_missing(monkeypatch):
@@ -659,5 +705,3 @@ def test_fetch_replies_no_conversation_id_returns_empty(monkeypatch):
     result = asyncio.run(scraper.fetch_replies_for_item(item))
     asyncio.run(client.aclose())
     assert result == []
-
-

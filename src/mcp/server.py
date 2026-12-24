@@ -47,15 +47,43 @@ def _ok(tool: str, data: dict[str, Any], duration_ms: float | None = None) -> di
     return payload
 
 
+def _classify(error: Exception) -> tuple[str, Any]:
+    """Give a fixable configuration failure its own code instead of "internal".
+
+    Everything that is not an `McpError` used to become `PS_INTERNAL_ERROR`,
+    which tells an agent "the server is broken" when the truth is often "set
+    one environment variable". Measured: a missing API key reaches this function
+    as a plain `ValueError` from `create_ai_client`, so `ps_score_items` and
+    `ps_run_pipeline` reported an internal error with no hint at all, while the
+    same failure raised as an `McpError` carried a code and a repair hint.
+
+    Matching on the message is deliberate and narrow: `ValueError` is raised for
+    a dozen different reasons in the AI client (`azure_endpoint_env is
+    required`, `Unsupported AI provider`), and widening this to every
+    `ValueError` would relabel real bugs as setup steps.
+    """
+    text = str(error)
+    if isinstance(error, ValueError) and "api_key" in text.lower():
+        return "PS_MISSING_API_KEY", {
+            "hint": (
+                "Export the environment variable named by `ai.api_key_env` "
+                "(or put it in .env) and call the tool again."
+            ),
+            "fixable_by": "configuration",
+        }
+    if isinstance(error, FileNotFoundError):
+        return "PS_CONFIG_NOT_FOUND", {"hint": "Check `periscope_path` / `config_path`."}
+    return "PS_INTERNAL_ERROR", None
+
+
 def _err(tool: str, error: Exception, duration_ms: float | None = None) -> dict[str, Any]:
     if isinstance(error, McpError):
         code = error.code
         message = error.message
         details = error.details
     else:
-        code = "PS_INTERNAL_ERROR"
+        code, details = _classify(error)
         message = str(error)
-        details = None
 
     payload = {
         "ok": False,

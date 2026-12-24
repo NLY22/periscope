@@ -86,6 +86,43 @@ Same payload on the CLI (`uv run python scripts/import_corpus.py --file export.j
 
 **All three entries are one feature, checked as such** (`tests/test_mcp_parity.py`): each can preview (`dry_run` / `--dry-run` / 只校验), each delegates validation to `src/corpus/ingest.py` rather than re-implementing it, and `tiering` is exposed by the MCP tool and the CLI — the two places that reproduce ablation arms — and deliberately *not* by the panel, where offering `marker` would invite importing evidence under the weaker layering rule.
 
+## Error Codes
+
+Every tool answers `{"ok": false, "error": {"code", "message", "details"}}`.
+The code is what an agent should branch on; `message` is for a human.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `PS_MISSING_API_KEY` | The provider named by `ai.api_key_env` has no key in the environment | Export that variable (or put it in `.env`) and call again — the run's fetched items are already stored |
+| `PS_CONFIG_NOT_FOUND` | No config file at the resolved path | Pass `periscope_path` / `config_path`, or create `<data-dir>/config.json` |
+| `PS_CONFIG_INVALID` | The config parsed but failed validation | Fix the named block; the message carries the pydantic error |
+| `PS_STAGE_NOT_FOUND` | A stage artifact (`raw` / `scored` / …) is absent for that `run_id` | Check `ps_get_run_meta` first — scoring needs a `raw` stage to exist |
+| `PS_RUN_NOT_FOUND` | No run with that id | `ps_list_runs` |
+| `PS_INVALID_INPUT` | The arguments themselves were rejected | Fix the arguments; `details` names the field |
+| `PS_INTERNAL_ERROR` | An unexpected failure | The message is the raw exception; this is the only code that means "a bug" |
+
+| `PS_RUN_NOT_FOUND` | No run with that id | `ps_list_runs` |
+| `PS_INVALID_STAGE` | Not a stage name the pipeline knows | `raw` / `scored` / `filtered` / `enriched` |
+| `PS_NOT_FOUND` | A generic lookup miss | Read the message for which object |
+| `PS_EMPTY_INPUT` | Nothing to act on (no items, no message) | Fetch or pass content first |
+| `PS_FEATURE_DISABLED` | The feature is off in this config | Turn it on, or use a tool that is enabled |
+| `PS_INVALID_REPO_PATH` | `periscope_path` is not a checkout | Point it at a directory containing `periscope/` |
+| `PS_REPO_NOT_FOUND` | Could not locate a checkout at all | Pass `periscope_path` or set `PERISCOPE_PATH` |
+| `PS_SECRETS_NOT_FOUND` | `PERISCOPE_MCP_SECRETS_PATH` is set but the file is missing | Create it, or unset the variable |
+| `PS_SECRETS_INVALID` | The secrets file exists but will not parse | It must be JSON |
+| `PS_BACKEND_UNAVAILABLE` | The local web backend is not running | Start `periscope-web` on the same data directory |
+| `PS_CLAIM_NOT_FOUND` | No claim with that id | `ps_list_claims` |
+| `PS_SESSION_NOT_FOUND` | No research session with that id | `ps_research_list` |
+| `PS_SUMMARY_NOT_FOUND` | No summary for that run and language | `ps_generate_summary` |
+| `PS_IMPORT_FAILED` | The import rejected every row | Read `details`; `dry_run` shows why per row |
+
+A missing API key is the case worth calling out: it reaches the server as a
+plain `ValueError` from the AI client, and it used to be reported as
+`PS_INTERNAL_ERROR` with no details — telling an agent the server was broken
+when the fix is one environment variable. `ps_run_pipeline` can get there after
+its fetch stage has already succeeded, so the key is the only thing missing and
+the collected items are not lost.
+
 ## Resources
 
 - `periscope://server/info`

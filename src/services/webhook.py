@@ -56,16 +56,23 @@ _SENSITIVE_HEADER_RE = re.compile(
 )
 
 
-def _truncate(value: str, limit: int, split: str) -> str:
+def _truncate(value: str, limit: int, split: str, *, notice: str = "") -> str:
     """Truncate a string to at most *limit* characters by splitting on *split*.
 
     Segments are accumulated in order until adding the next one would
     exceed *limit* characters.  Remaining segments are dropped.
 
+    When anything is dropped, *notice* is appended so the reader knows the
+    message is incomplete. Measured with the documented
+    `#{summary?limit=3000&split=---}`: a 3,835-character daily digest lost 9 of
+    40 sections and arrived looking complete — a truncated digest that claims to
+    be the whole thing is worse than a short one that says so.
+
     Args:
         value: The full text to truncate
         limit: Maximum number of characters allowed
         split: Delimiter to split value into segments
+        notice: Appended when segments were dropped; empty means stay silent
 
     Returns:
         Truncated text
@@ -74,11 +81,26 @@ def _truncate(value: str, limit: int, split: str) -> str:
     kept: list[str] = []
     current_chars = 0
 
-    for seg in segments:
+    for index, seg in enumerate(segments):
         # +len(split) for the delimiter that will be re-joined
         seg_chars = len(seg) + (len(split) if kept else 0)
         if kept and current_chars + seg_chars > limit:
-            break
+            dropped = len(segments) - index
+            body = split.join(kept)
+            if notice:
+                rendered = notice.replace("{dropped}", str(dropped))
+                # The notice must not push the result past the caller's limit, or
+                # delivery fails on exactly the long messages it exists for. It
+                # also must never displace the content: a limit too small for
+                # both yields the content alone. The first version reserved the
+                # notice's length first, which at limit=5 wiped the body and left
+                # only the apology.
+                if len(body) + len(rendered) <= limit:
+                    return body + rendered
+                if len(body) <= limit:
+                    return body
+                return body[:limit]
+            return body
         kept.append(seg)
         current_chars += seg_chars
 
@@ -134,7 +156,13 @@ def _render(
             split_delim = params.get("split", "---")
 
             if limit and split_delim:
-                return _truncate(str(value), limit, split_delim)
+                # Say so when sections are dropped. The notices are bilingual
+                # and short because the same template serves every language the
+                # digest supports; `{dropped}` is filled in by `_truncate`.
+                notice = params.get("notice") or (
+                    "\n\n> …（超出投递长度上限，剩余 {dropped} 段已省略）"
+                )
+                return _truncate(str(value), limit, split_delim, notice=notice)
 
             return str(value)
 

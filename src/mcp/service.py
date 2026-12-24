@@ -29,6 +29,8 @@ from .pipeline_adapter import (
     resolve_periscope_path,
 )
 from .run_store import RunStore
+from . import investigations as _investigations
+from . import research_ops as _research_ops
 from ..services.webhook import WebhookNotifier
 
 
@@ -816,35 +818,7 @@ class PipelineService:
 
     async def investigation_backend(self, method: str, path: str, *, payload: dict | None = None,
                                     params: dict | None = None) -> dict[str, Any]:
-        """Forward new investigation calls to the single local backend."""
-        import httpx
-
-        base = os.environ.get("PERISCOPE_BACKEND_URL", "http://127.0.0.1:8790").rstrip("/")
-        try:
-            parsed = urlsplit(base)
-            if (parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
-                    or parsed.username is not None or parsed.password is not None or parsed.path
-                    or parsed.query or parsed.fragment or parsed.port is not None and not 1 <= parsed.port <= 65535):
-                raise ValueError("backend must be a local HTTP origin")
-        except ValueError as exc:
-            raise McpError(code="PS_INVALID_INPUT", message=str(exc)) from exc
-        try:
-            async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
-                response = await client.request(method, base + path, json=payload, params=params)
-        except httpx.RequestError as exc:
-            raise McpError(code="PS_BACKEND_UNAVAILABLE", message="Start the local Periscope web backend first.") from exc
-        if response.status_code >= 400 or response.is_redirect:
-            code = "PS_INVALID_INPUT" if response.status_code in {400, 422} else "PS_NOT_FOUND" if response.status_code == 404 else "PS_BACKEND_ERROR"
-            message = f"Local backend returned HTTP {response.status_code}."
-            if response.status_code in {400, 404}:
-                try:
-                    detail = response.json().get("detail")
-                    if isinstance(detail, str):
-                        message = detail[:300]
-                except (ValueError, AttributeError):
-                    pass
-            raise McpError(code=code, message=message)
-        return response.json()
+        return await _investigations.call_investigation_backend(method, path, payload=payload, params=params)
 
     async def investigation_create(self, *, question: str) -> dict[str, Any]:
         return await self.investigation_backend("POST", "/api/investigations", payload={"question": question})
@@ -853,7 +827,7 @@ class PipelineService:
         return await self.investigation_backend("GET", "/api/investigations", params={"limit": limit})
 
     async def investigation_get(self, *, investigation_id: str) -> dict[str, Any]:
-        return await self.investigation_backend("GET", "/api/investigations/" + quote(investigation_id, safe=""))
+        return await self.investigation_backend("GET", _investigations.investigation_path(investigation_id))
 
     async def investigation_submit(self, *, investigation_id: str, message: str, request_key: str,
                                    seeds: list[str] | None, budget: float, max_pages: int | None, depth: int) -> dict[str, Any]:
@@ -862,70 +836,39 @@ class PipelineService:
         if seeds is not None:
             payload["seeds"] = seeds
         return await self.investigation_backend(
-            "POST", "/api/investigations/" + quote(investigation_id, safe="") + "/rounds",
+            "POST", _investigations.investigation_path(investigation_id, "/rounds"),
             payload=payload)
 
     async def investigation_status(self, *, round_id: str, after: int) -> dict[str, Any]:
-        return await self.investigation_backend("GET", "/api/investigation-rounds/" + quote(round_id, safe=""),
+        return await self.investigation_backend("GET", _investigations.round_path(round_id),
                                                 params={"after": after})
 
     async def investigation_stop(self, *, round_id: str) -> dict[str, Any]:
-        return await self.investigation_backend("POST", "/api/investigation-rounds/" + quote(round_id, safe="") + "/stop")
+        return await self.investigation_backend("POST", _investigations.round_path(round_id, "/stop"))
 
     async def investigation_evidence(self, *, object_id: str, version_id: str) -> dict[str, Any]:
-        return await self.investigation_backend("GET", "/api/evidence/" + quote(object_id, safe=""),
+        return await self.investigation_backend("GET", _investigations.evidence_path(object_id),
                                                 params={"version": version_id})
 
     def evidence_get(
         self, *, object_id: str, version_id: str,
         periscope_path: str | None = None, config_path: str | None = None,
     ) -> dict[str, Any]:
-        corpus = self._require(self._periscope_orchestrator(periscope_path, config_path).get_corpus(), "corpus")
-        if not corpus._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_versions'").fetchone():
-            raise McpError(code="PS_NOT_FOUND", message="evidence version not found")
-        from periscope.evidence.versions import EvidenceVersions
-        store = EvidenceVersions(corpus)
-        version = store.get_version(object_id, version_id)
-        if version is None:
-            raise McpError(code="PS_NOT_FOUND", message="evidence version not found")
-        return {"object_id": object_id, "version_id": version_id, "version": version,
-                "observations": store.observations(object_id, version_id), "observations_limit": 50}
+        return _investigations.get_evidence_snapshot(
+            self, object_id=object_id, version_id=version_id,
+            periscope_path=periscope_path, config_path=config_path,
+        )
 
     async def crawl_public(
         self, *, topic: str, seeds: list[str], form_fields: dict[str, str] | None = None,
         max_pages: int = 12, depth: int = 2, budget: float = 30, save: bool = False,
         periscope_path: str | None = None, config_path: str | None = None,
     ) -> dict[str, Any]:
-        """Run the shared bounded crawler and optionally save its results."""
-        from periscope.collection.crawling.engine import CrawlOptions, crawl_async
-
-        try:
-            if not topic.strip() or not 1 <= len(seeds) <= 6:
-                raise ValueError("a topic and one to six seed URLs are required")
-            if not 1 <= max_pages <= 50 or not 0 <= depth <= 5:
-                raise ValueError("max_pages must be 1–50 and depth must be 0–5")
-            if not math.isfinite(budget) or not 0 < budget <= 180:
-                raise ValueError("budget must be greater than zero and at most 180 seconds")
-            options = CrawlOptions(tuple(seeds), max_pages=max_pages, depth=depth, budget=budget,
-                                   form_fields=tuple((form_fields or {}).items()))
-        except ValueError as exc:
-            raise McpError(code="PS_INVALID_INPUT", message=str(exc)) from exc
-        rows, stats = await crawl_async(topic.strip(), options)
-        storage: dict[str, Any] = {"status": "not_requested"}
-        if save:
-            try:
-                from periscope.evidence.journal import save_batch
-
-                corpus = self._require(
-                    self._periscope_orchestrator(periscope_path, config_path).get_corpus(), "corpus"
-                )
-                storage = {"status": "saved", **save_batch(corpus, rows)}
-            except Exception as exc:
-                storage = {"status": "failed", "error": exc.code if isinstance(exc, McpError)
-                           else type(exc).__name__}
-        return {"topic": topic.strip(), "rows": rows, "reports": stats["reports"],
-                "stats": {key: value for key, value in stats.items() if key != "reports"},
-                "stored": storage["status"] == "saved", "storage": storage}
+        return await _investigations.run_public_crawl(
+            self, topic=topic, seeds=seeds, form_fields=form_fields,
+            max_pages=max_pages, depth=depth, budget=budget, save=save,
+            periscope_path=periscope_path, config_path=config_path,
+        )
 
     def corpus_search(
         self,
@@ -994,17 +937,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        store = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_claim_store(),
-            "analysis",
+        return _research_ops.list_claims(
+            self, status=status, limit=limit,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        claims = store.claims_by_status(status, limit=max(1, min(limit, 200)))
-        return {
-            "status": status,
-            "count": len(claims),
-            "claims": [c.to_dict() for c in claims],
-            "stats": store.stats(),
-        }
 
     def get_claim(
         self,
@@ -1012,18 +948,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        store = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_claim_store(),
-            "analysis",
+        return _research_ops.get_claim(
+            self, claim_id=claim_id,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        claim = store.get_claim(claim_id)
-        if claim is None:
-            raise McpError(
-                code="PS_CLAIM_NOT_FOUND",
-                message=f"claim_id={claim_id} does not exist.",
-                details={"claim_id": claim_id},
-            )
-        return {"claim": claim.to_dict(), "evidence": store.evidence_for(claim_id)}
 
     async def research_start(
         self,
@@ -1031,18 +959,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        if not question.strip():
-            raise McpError(code="PS_INVALID_INPUT", message="question must not be empty.")
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return await _research_ops.research_start(
+            self, question=question,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        report = await session.start(question.strip())
-        return {
-            "session_id": report.session_id,
-            "markdown": report.markdown,
-            "planner_attached": session.llm_available,
-        }
 
     async def research_followup(
         self,
@@ -1051,27 +971,11 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        if not message.strip():
-            raise McpError(code="PS_INVALID_INPUT", message="message must not be empty.")
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return await _research_ops.research_followup(
+            self, session_id=session_id, message=message,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        try:
-            report = await session.followup(session_id, message.strip())
-        except KeyError as exc:
-            raise McpError(
-                code="PS_SESSION_NOT_FOUND",
-                message=str(exc),
-                details={"session_id": session_id},
-            ) from exc
-        return {
-            "session_id": report.session_id,
-            "markdown": report.markdown,
-            "planner_attached": session.llm_available,
-        }
 
-    # --------------------------------------------------- P2: per-round verbs
     async def research_step(
         self,
         session_id: str,
@@ -1079,21 +983,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return await _research_ops.research_step(
+            self, session_id=session_id, message=message,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        try:
-            result = await session.step(session_id, (message or "").strip())
-        except KeyError as exc:
-            raise McpError(
-                code="PS_SESSION_NOT_FOUND",
-                message=str(exc),
-                details={"session_id": session_id},
-            ) from exc
-        payload = result.to_dict()
-        payload["planner_attached"] = session.llm_available
-        return payload
 
     def research_draft(
         self,
@@ -1102,25 +995,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return _research_ops.research_draft(
+            self, session_id=session_id, revision=revision,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        draft = session.drafts.get(session_id, revision)
-        if draft is None:
-            raise McpError(
-                code="PS_SESSION_NOT_FOUND",
-                message=f"session {session_id} has no draft revision "
-                        f"{revision if revision is not None else 'yet'}.",
-                details={"session_id": session_id, "revision": revision},
-            )
-        return {
-            "revision": draft.revision,
-            "origin": draft.origin,
-            "markdown": draft.markdown(),
-            "sections": [s.to_dict() for s in draft.sections],
-            "revisions": session.drafts.revisions(session_id),
-        }
 
     def research_edit(
         self,
@@ -1130,26 +1008,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        if not body.strip():
-            raise McpError(code="PS_INVALID_INPUT", message="body must not be empty.")
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return _research_ops.research_edit(
+            self, session_id=session_id, section_id=section_id, body=body,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        try:
-            draft = session.edit_section(session_id, section_id, body)
-        except KeyError as exc:
-            raise McpError(
-                code="PS_SESSION_NOT_FOUND",
-                message=str(exc),
-                details={"session_id": session_id, "section_id": section_id},
-            ) from exc
-        section = draft.section(section_id)
-        return {
-            "revision": draft.revision,
-            "origin": draft.origin,
-            "section": section.to_dict() if section else None,
-        }
 
     async def research_answer(
         self,
@@ -1160,23 +1022,11 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return await _research_ops.research_answer(
+            self, session_id=session_id, request_id=request_id,
+            answer=answer, skip=skip,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        try:
-            result = await session.answer_request(
-                session_id, request_id, answer, skip=skip
-            )
-        except KeyError as exc:
-            raise McpError(
-                code="PS_SESSION_NOT_FOUND",
-                message=str(exc),
-                details={"session_id": session_id, "request_id": request_id},
-            ) from exc
-        payload = result.to_dict()
-        payload["planner_attached"] = session.llm_available
-        return payload
 
     def research_status(
         self,
@@ -1184,34 +1034,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return _research_ops.research_status(
+            self, session_id=session_id,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        record = session.store.get_session(session_id)
-        if record is None:
-            raise McpError(
-                code="PS_SESSION_NOT_FOUND",
-                message=f"session_id={session_id} does not exist.",
-                details={"session_id": session_id},
-            )
-        return {
-            "session": self._jsonable(record),
-            "subquestions": [self._jsonable(s) for s in session.store.subquestions(session_id)],
-            "turns": [self._jsonable(t) for t in session.store.turns(session_id, limit=50)],
-            "report": session.render_report(session_id),
-            "draft": (
-                {
-                    "revision": draft.revision,
-                    "origin": draft.origin,
-                    "sections": [s.to_dict() for s in draft.sections],
-                }
-                if (draft := session.drafts.latest(session_id)) is not None else None
-            ),
-            "pending_requests": [
-                r.to_dict() for r in session.drafts.pending_requests(session_id)
-            ],
-        }
 
     def research_list(
         self,
@@ -1219,12 +1045,10 @@ class PipelineService:
         periscope_path: str | None = None,
         config_path: str | None = None,
     ) -> dict[str, Any]:
-        session = self._require(
-            self._periscope_orchestrator(periscope_path, config_path).get_research_session(),
-            "research",
+        return _research_ops.research_list(
+            self, limit=limit,
+            periscope_path=periscope_path, config_path=config_path,
         )
-        sessions = session.store.list_sessions(limit=max(1, min(limit, 100)))
-        return {"count": len(sessions), "sessions": [self._jsonable(s) for s in sessions]}
 
     @staticmethod
     def _profiles(ctx: PipelineContext) -> ProfileRegistry:

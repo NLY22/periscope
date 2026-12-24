@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 from src.corpus.sections import claimable_of
 from src.models import ContentItem, Section, SourceType
-from src.orchestrator import Orchestrator, _deduplication_item_key
+from src.orchestrator import Orchestrator
+from src.orchestrator_filtering import _deduplication_item_key
 
 NOW = datetime(2026, 9, 29, tzinfo=timezone.utc)
 

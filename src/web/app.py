@@ -26,11 +26,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from periscope.collection.crawling.engine import CrawlOptions
 from periscope.investigations.crawl import stream_crawl, stream_auto_search
 from periscope.investigations.runner import InvestigationRunner
-from periscope.investigations.planning import QueryPlanner, _is_followup
+from periscope.investigations.planning import QueryPlanner
 from periscope.investigations.pending import stream_pending_candidates
+from periscope.investigations.service import submit_investigation_round as _submit_investigation_round
 from periscope.investigations.answer import EvidenceAnswerer
 from periscope.evidence.versions import EvidenceVersions
 
@@ -296,23 +296,20 @@ def create_app(orchestrator: Any) -> FastAPI:
     @app.post("/api/investigations/{investigation_id}/rounds")
     async def submit_investigation_round(investigation_id: str, req: InvestigationRoundRequest) -> dict[str, Any]:
         try:
-            runner = state.investigations()
-            seeds = req.seeds
-            if "seeds" not in req.model_fields_set and _is_followup(req.message):
-                seeds = runner.store.previous_options(investigation_id, req.request_key).get("seeds") or []
-            if len(seeds) > 6 or (req.max_pages is not None and not 1 <= req.max_pages <= 50) or not 0 <= req.depth <= 5 or not 30 <= req.budget <= 180:
-                raise ValueError("invalid seeds or collection limits")
-            options = (CrawlOptions(tuple(seeds), max_pages=req.max_pages if req.max_pages is not None else 12, depth=req.depth, budget=req.budget, include_seed=True)
-                       if seeds else None)
-            collector = (lambda message: stream_crawl(message, options)) if options else (
-                lambda message: stream_auto_search(message, budget=req.budget, max_pages=req.max_pages, depth=req.depth, emit_progress=True))
-            plan_collector = (None if options or req.max_pages is not None else
-                              lambda query, variants: stream_auto_search(query, budget=req.budget, depth=req.depth, variants=variants, emit_progress=True))
-            round_id = runner.submit(investigation_id, req.message, req.request_key,
-                                     collector=collector, budget=req.budget,
-                                     options={"seeds": seeds, "budget": req.budget,
-                                              "max_pages": req.max_pages, "depth": req.depth}, plan_collector=plan_collector,
-                                     resume_collector=stream_pending_candidates)
+            round_id = _submit_investigation_round(
+                state.investigations(),
+                investigation_id,
+                message=req.message,
+                request_key=req.request_key,
+                seeds=req.seeds,
+                seeds_provided="seeds" in req.model_fields_set,
+                budget=req.budget,
+                max_pages=req.max_pages,
+                depth=req.depth,
+                crawl_fn=stream_crawl,
+                auto_search_fn=stream_auto_search,
+                resume_fn=stream_pending_candidates,
+            )
             return {"round_id": round_id}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

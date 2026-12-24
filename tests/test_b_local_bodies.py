@@ -113,3 +113,28 @@ def test_hydration_does_not_change_the_ranking_pool_contract():
     assert "SUBSTR" in src.upper(), (
         "search() no longer truncates its candidate pool; a query would now "
         "read whole article bodies for hundreds of rows")
+
+
+def test_like_search_escapes_wildcards():
+    from periscope.search.local import _like_pattern
+
+    assert _like_pattern("100%_ok\\") == "%100\\%\\_ok\\\\%"
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        "CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT, publisher TEXT, "
+        "source_type TEXT, published_at TEXT, url TEXT, author TEXT, trust REAL, content TEXT)"
+    )
+    db.execute(
+        "INSERT INTO items VALUES ('1', 'foo_bar', 'p', 'rss', '2026-01-01', 'https://x/1', 'a', 0.8, 'x')"
+    )
+    db.execute(
+        "INSERT INTO items VALUES ('2', 'fooXbar', 'p', 'rss', '2026-01-01', 'https://x/2', 'a', 0.8, 'x')"
+    )
+    db.commit()
+    rows = db.execute(
+        "SELECT id FROM items WHERE title LIKE ? ESCAPE '\\'",
+        (_like_pattern("foo_bar"),),
+    ).fetchall()
+    assert [r["id"] for r in rows] == ["1"]

@@ -12,7 +12,6 @@ dependencies = [
     "openai>=1.54.0",
     "google-genai>=0.3.0",
     "pydantic>=2.9.0",
-    "python-dateutil>=2.9.0",
     "rich>=13.9.0",
     "tenacity>=9.0.0",
     "python-dotenv>=1.0.0",
@@ -49,6 +48,7 @@ periscope-topic = "periscope.cli.topic:main"
 periscope-mcp = "src.mcp.server:main"
 periscope-web = "src.web.server:main"
 periscope-wizard = "src.setup.wizard:main"
+periscope-ask = "src.ask:main"
 periscope-webhook = "src.services.webhook_cli:main"
 periscope-wechat = "src.services.wechat_cli:main"
 

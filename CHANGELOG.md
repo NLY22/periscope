@@ -15,6 +15,615 @@ uv run python scripts/eval_multiturn.py                 # 调用数比值 / 轮�
 
 ---
 
+## 工作区改动（分支与 `main` 同头，改动尚未提交）
+
+这一节的每条改动都只在工作区里，没有提交。凡是"修好了"的说法都以本机实测为准，命令写在每条后面。
+
+### 启动崩溃：`NO_PROXY` 里的裸 `::1`
+
+**症状**：装了代理管理器的机器上，任何 `httpx.AsyncClient()` 构造都抛 `InvalidURL: Invalid port: ':1]'`，全量测试 73 项红，报错信息里没有一个字提到 `NO_PROXY`。
+
+**根因**：httpx 0.28 在**构造 client 时**就把 `NO_PROXY` 每一项转成 URL pattern。它的 IPv6 分支（`is_ipv6_hostname`）认裸写法并自己补方括号；而 `[::1]` 这种带方括号的写法不匹配该分支，落到通用分支拼成 `all://*[::1]`，URL 解析随即失败。Windows 上的代理管理器常写 `NO_PROXY=...,localhost,::1,[::1]`，两种写法并存。
+
+**修法**：`src/_envproxy.py` 在导入 `src` / `periscope` 时把 `[::1]` 还原成 `::1`（保留旁路语义，不是丢弃这一项），只丢弃改写后仍无法解析的条目。两个大小写拼写会被合并重写，否则残留的旧副本会把坏条目带回来。
+
+```bash
+python -m pytest tests/test_envproxy.py -q          # 7 项，含"构造一个 client 不抛异常"
+python -m pytest -q                                 # 带着 ::1,[::1] 的环境变量也应全绿
+```
+
+### 测试垃圾：`.periscope-scratch` 涨到 3.87 GB
+
+**根因不是"删不掉就算了"这个设计，而是拆除顺序**：pytest 先拆内层 fixture，`scratch_path` 的 `finally` 执行时依赖它的 `corpus` fixture 仍持有 SQLite 连接；Windows 上打开的连接会锁住文件，`rmtree(ignore_errors=True)` 于是静默失败。累积结果：12,629 个 `test-*` 目录、1.7 GB。
+
+**修法**：`tests/conftest.py` 加 `pytest_sessionfinish`，等所有 fixture 值释放后统一回收一次。实测 `13171 → 0`。
+
+```bash
+python -m pytest -q && ls .periscope-scratch/test-* | wc -l   # 期望 0
+```
+
+### 文档目录树漂移
+
+README 的能力表与目录树同时画着 `periscope/investigation/` 与 `periscope/collection/journal/`；真实路径是 `investigations/` 与 `evidence/`，`journal/` 从来不存在。原有的 46 条文档护栏检查符号、命令、flag、环境变量与配置默认值 —— 唯独不检查"目录是否存在"，而这正是新人第一个读的东西。
+
+新增三条守卫（`tests/test_docs_match_code.py`）：目录树里的路径必须存在；README 反引号里的路径必须存在；磁盘上的包目录不能漏画。每条都带一条"喂给它一个错路径"的自证，防止空转。
+
+### 死代码与测试专用转发
+
+- 根目录 4 个调试残留已删除：三个不在测试目录内、却用测试文件名前缀的抓取试验脚本（前缀会让人以为它们被 pytest 收集），加一张验证码截图。它们硬编码了本机绝对路径，既不被收集也没被 gitignore，纯噪声。
+- `src/orchestrator.py` 里 3 个仅供 `tests/test_locator_dedup.py` 使用的转发导入已移除，测试改为从真实定义处 `src.orchestrator_filtering` 导入。
+- `src/analysis/claims.py` 从 `corpus/terms.py` 导入的 7 个名字里有 6 个从未在本文件使用，只是转发，已删。
+
+### 新增测试
+
+`tests/test_envproxy.py`（7）、`tests/test_orchestrator_filtering.py`（12）、`tests/test_corpus_terms.py`（6）、`tests/test_docs_match_code.py` 新增 3。
+
+```bash
+python -m pytest tests/test_envproxy.py tests/test_orchestrator_filtering.py tests/test_corpus_terms.py -q
+```
+
+### 7 个命令行入口：从"名字对得上"到"真的能跑"
+
+README 说这 7 个命令「全部开箱即用」，但没有任何测试执行过其中任何一个。原有的 `tests/test_cli_entry_points.py` 只检查**散文里提到的命令名**是否出现在 `pyproject.toml` 的 scripts 表里 —— 表和自己对得上，与命令能不能启动无关。
+
+新增 `tests/test_console_scripts_run.py`：对 scripts 表里每一条，按 `module:callable` 在子进程里真的调一次 `--help`，断言 exit 0 且输出含 usage。走 `importlib` + 声明目标而不是 `.exe` 包装器，所以没过 `uv sync` 的检出也能跑。实测 7/7 通过 —— 那句承诺是真的，现在有东西守着它。
+
+### MCP 工具数护栏改成运行时实测
+
+原护栏用正则数 `server.py` 里的 `def ps_*` **函数定义**，然后当作"已注册的工具集"和 README 比较。这只有在每个工具都定义在 `server.py`、且都叫 `ps_*` 时才成立：把工具挪进辅助模块，或换个命名，护栏就会拿错数字去比，而且不会报错。
+
+改为 `asyncio.run(mcp.list_tools())`，读真正注册的名字。当前两者一致（36/36），所以这是把一个"现在恰好对"的检查换成"以后也不会错"的检查。
+
+### 平台验收矩阵：13 条证据引用开始有人守
+
+`docs/platform-deep-collection-matrix.md` 是全仓信息密度最高的文档：逐平台标注代码路径 / 历史样本 / 本轮探测三种证据等级、partial 原因、实测耗时与节点上限，别处没有第二份。但它没有被任何测试守住 —— 重命名 `platforms/xhs.py` 会让 13 行的"证据"列全部指向不存在的文件，而表格是散文，没人会发现。
+
+新增两条：矩阵引用的每个模块路径必须存在；磁盘上每个平台适配器必须有对应行（`browser` 是共享会话助手、`youtube` 只提供 HTML 解析，二者豁免）。各带一条自证。
+
+补的过程中它当场抓到一个真缺口：Hacker News 那一行写的是全路径 `periscope/collection/platforms/hackernews.py`，其余行写相对路径 `platforms/xhs.py`。两种都是合法引用，校验函数已统一处理，而不是去改那一行。
+
+### `extractors` 配置块：从"只有代码知道"到有文档
+
+`Config.extractors` 存在、`RSSScraper` 会读、示例配置里甚至已经在用它的下游字段 `content_extractor: "trafilatura"` —— 而 `docs/configuration.md` 从头到尾没提过这个块。
+
+查证后确认示例配置**没有**缺块：`ExtractorRegistry` 的 `_DEFAULTS` 已预载 `trafilatura`，所以 JSON 里不写 `extractors` 也照常生效（我一开始误判成"缺块导致静默失效"，实测推翻了自己）。真正缺的是文档：用户无从知道 `favor_precision` / `favor_recall` 可以调。
+
+补齐 `## Article Extractors` 一节，写明两个 flag、默认值，以及"该块可以整个省略，示例配置因此不带它"。新增两条护栏：Config 的每个顶层块必须在指南里被提到；该节必须写明块可省略。
+
+护栏做了变异测试：删掉整节后准确报出 `['extractors']`，恢复后转绿。
+
+```bash
+python -m pytest tests/test_console_scripts_run.py -q        # 9 项
+python -m pytest tests/test_docs_match_code.py -q            # 57 项，含全部新守卫
+```
+
+### 删除 `python-dateutil` 依赖
+
+全仓只有一处用它：`src/scrapers/twitter.py` 里 `isoparse(created_at_str)`，作为 Twitter 旧格式 `strptime` 失败后的兜底。Python 3.11+ 的 `datetime.fromisoformat` 接受同样的形状（含尾部 `Z` 与小数秒），实测两者对 `Jan 15 2024` 这类非 ISO 输入都抛 `ValueError` —— 是等价替换，不是收窄。
+
+没有测试覆盖这个兜底分支的边界，所以先补了 `tests/test_twitter.py` 的四组参数化用例（`Z`、`.000Z`、`.123456Z`、`+00:00`），再动代码。断言比较到秒：毫秒被保留是正确行为，不是本测试的主题。
+
+`pyproject.toml` 少一行，`uv.lock` 里 `periscope` 的两处直接声明同步删除；`python-dateutil` 仍留在锁文件中作为 `trafilatura` 等包的传递依赖，这是对的。
+
+```bash
+python -m pytest tests/test_twitter.py -q      # 31 项
+uv lock --check                                # 锁文件与 pyproject 一致
+```
+
+验证方式是把 `sys.modules['dateutil']` 置为 `None` 后再导入 `src.scrapers.twitter`，模块仍可加载 —— 依赖真的没了，不是"还装着所以看不出问题"。
+
+### README 的快手承诺校准
+
+README 在「深度采集平台与专项适配（12+）」的小节里列了快手，读起来像它和其它 11 个平台一样能取讨论。而矩阵文档对快手写的是：作者正文「部分：历史搜索响应文案，非详情正文」、评论「未知：未实现」、楼中楼「未知：未实现」、分页「部分：接口返回业务码 400002 时报告验证码要求，在验证码页停止」。
+
+小节标题补上「其中快手仅到检索探测」，并在列举前加一句显式说明，快手那一条也改为「仅检索探测与验证码状态识别感知，详情与评论未实现」。能力没变，只是不再让人误读。
+
+新增一条护栏：矩阵里任何**内容层**（作者正文／评论／楼中楼／分页四列）标为未实现的平台，若 README 的深采列表也提到它，那一条必须带限制词。
+
+这条护栏一开始判得太粗 —— 把「增量补采与历史版本未实现」也算进去，结果十二个平台全中，因为它是一个全项目都不具备的能力，写在每一行里。收窄到内容层四列后，命中的只剩快手，与实际情况一致。
+
+### 端到端实测：导入 → 检索 → Web 面板
+
+用隔离数据目录跑了一遍真实主路径，而不是只信测试：
+
+```bash
+export PERISCOPE_DATA_DIR=.periscope-scratch/smoke
+periscope-topic --topic "固态电池" --cached-only
+python scripts/import_corpus.py --file data/export.example.json --data-dir .periscope-scratch/smoke
+periscope-topic --topic "定价" --cached-only
+periscope-web --data-dir .periscope-scratch/smoke --port 8899
+```
+（依次为：空库 0 条退出 0 且留分片；导入 4 条；检索到 1 条并带来源/日期/节选；面板启动。）
+
+Web 面板 `/api/stats` 返回 4 条、来源分布正确；`/api/search?q=定价` 返回 `count=1` 且 `items` 长度一致；`/api/investigations`、`/api/claims` 都能正常响应。
+
+顺手记下两件与代码无关、但会拦住新用户的事：
+
+1. `import_corpus.py` 在数据目录没有 `config.json` 时会报错，并**在错误信息里给出可直接执行的修复命令**（`cp data/config.example.json <dir>/config.json`）。照做即通，这条路径不需要改。
+2. `Start-Process` 在本机失败，因为环境里同时有 `NO_PROXY` 和 `no_proxy` 两个键，PowerShell 的字典不接受同键不同大小写。这是 Windows 小写环境变量的老问题；`src/_envproxy.py` 已把两者合并成同一份值，所以项目自己的进程不受影响。
+
+### 修掉一个自相矛盾的统计行
+
+空库实测时发现 CLI 会同时打印「共 1 条」和「本地 0 条」。
+
+根因是两处词项集合不一致：`layers.local_lookup` 用 `terms_of(topic)` 中长度 ≥ 3 的长词构造 FTS match 来计数，而 `search()` 还会把短词（`定价`、`V4`、`芯片`）走 LIKE 兜底 —— 短词命中时 match 表达式为空，计数恒为 0，行却照常返回。中文两字词极多，这不是边角情况。
+
+修法：没有长词 match 时，用实际返回的行数作为下界，而不是报一个错的零。有长词时仍走索引计数，因为那是全库总数而非当页条数。
+
+新增 `tests/test_topic_local_count.py`（3 项），并做了变异测试：撤掉修复后报 `reported 0 hits but returned 1 rows`，恢复后转绿。
+
+### 一次自造事故与它换来的护栏
+
+做上面那个变异测试时用 `Set-Content -Encoding utf8` 还原文件，PowerShell 写入了 UTF-8 BOM。下一次全量跑出现三条 `SyntaxError: invalid non-printable character U+FEFF`，报错指向 `tests/test_b_import_boundary.py`，而实际被改的是 `periscope/topics/layers.py` —— 错误信息完全没有指向真正的问题文件。
+
+按字节剥掉 BOM 后恢复。随后加了一条护栏：`src/`、`periscope/`、`tests/`、`scripts/`、`tools/`、`core/`、`collectors/`、`probes/` 下的 `.py` 不得以 BOM 开头。同样做了变异测试（按字节注入 → 报错，剥离 → 转绿）。
+
+BOM 在任何编辑器里都不可见，却会让 `import` 直接失败，而且报错位置会误导。值得一条常驻检查。
+
+### MCP：从「注册成功」到「协议层能调用」
+
+README 承诺「通过标准 stdio 协议提供 36 个原生工具，供外部智能体驱动」。此前只有三条测试，全是测 `--log-level` 参数转发，没有一条真的跑过协议。
+
+新增 `tests/test_mcp_protocol.py`（3 项），起一个真实子进程，走完 `initialize` → `notifications/initialized` → `tools/list` → `tools/call`：断言 36 个工具都带 description 与 inputSchema（agent 无法描述的工具体等于无法调用）、只读工具经协议返回 MCP 形状的文本而非 traceback、猜错工具名得到可解析的错误而非崩溃。
+
+实测结果：握手返回 `periscope-mcp 1.26.0`，36 个工具齐全，`ps_get_metrics` / `ps_corpus_stats` / `ps_list_claims` / `ps_list_runs` 都能正常响应。
+
+### 发现并补上 5 个未文档化环境变量
+
+探针暴露出一个更值得修的东西：`ps_corpus_stats` 报 67 条，而隔离目录里只有 4 条。查下去不是 bug —— MCP 从 `<periscope>/data/config.json` 旁边解析数据目录，`PERISCOPE_DATA_DIR` 只对 CLI 与话题检索生效。这是两个入口的不同约定，文档里一个字都没说。
+
+继续追，发现根因在护栏本身：检查「代码读取的环境变量是否都有文档」的那条测试只扫 `src/` 和 `scripts/`，**从不扫 `periscope/`** —— 而数据目录开关就住在 `periscope/runtime/paths.py`。
+
+扩到 `periscope/` 后一次报出 5 个未文档化变量：`PERISCOPE_DATA_DIR`、`PERISCOPE_COOKIE_DIR`、`PERISCOPE_BROWSER_PROFILE_DIR`、`PERISCOPE_COLLECT_DIR`、`PERISCOPE_REPORT_DIR`。它们恰好就是「想把数据搬出仓库」时需要的全部开关。
+
+补进 `docs/configuration.md` 的环境变量表，并写明 MCP 与 CLI 在数据目录上的差异（否则用户设了 `PERISCOPE_DATA_DIR` 却发现 `ps_corpus_stats` 没动，只能猜）。
+
+同一条盲点还影响符号守卫：它构造词表时同样漏掉 `periscope/`，于是三个真实存在的变量名被判定为「仓库里不存在的标识符」。一并修好，并各加一条自证 —— 假变量仍然会被抓、真变量通过。
+
+### 真实网络全链路实测
+
+前五轮都用 `--cached-only` 绕开网络，这次真的跑了一遍：
+
+```bash
+periscope-topic --topic "固态电池量产" --speed fast
+```
+
+19.6 秒返回 **8 条带正文、6 条多家独立报道**的结果，来源去重正确（同一篇被 36氪 / QQ News / 新浪财经 转载时正确标注为「多家独立报道」），正文出处与原始链接分开记录。109 个来源纳入计划、11 个返回资料、33 个未赶上预算，失败与超时的源逐个点名。
+
+退出码 0，尾部提示 `python topic.py --ingest-last`；照做，839 行中入库 830 条。
+
+### 修掉一句与实现相反的注释
+
+上面那次增量入库打印 `clustered: 0` / `duplicate rate: 0.0%`。查库发现 830 行 `cluster_id` **全为 NULL**，而 `ingest.py` 的注释写着「新行自己会被 `add_items` 分配初始 cluster_id」。
+
+核对 `src/corpus/store.py`：`cluster_id` 只在 `recompute_clusters` 里被写，`add_items` 从不碰它。注释与实现相反，而这句注释正是增量路径敢跳过聚簇的理由。
+
+后果不是灾难（下次全量会修好），但确实有影响：未聚簇期间，每一条重复行都会被算成一家「独立来源」，把「多少家支持这个说法」的计数抬高。已按实测改写注释，并新增 `tests/test_corpus.py::test_add_items_leaves_cluster_id_null_until_a_recompute_runs` 钉住真实行为——包括「`recompute_clusters` 之后没有 NULL」这半边。
+
+随后跑了一次全量 `python -m periscope.operations.ingest` 验证承诺不假：**191,411 行更新、181,683 个簇、零 NULL**。注释里那句「下一次全量会修好」是真的。
+
+### 全量入库的范围写进 `--help`
+
+同一次全量跑出 19 万行，因为它读 `collect/`、`shards/` **和仓库根目录**下所有已知分片，而不是只处理本次会话。这个行为合理（重建语料本就该全量），但 `--help` 一个字都没说，用户随手跑一次会拿到意外的数据量。
+
+`--help` 末尾补上范围说明与两条出路（`--only <分片>` 只导一份、`--dry-run` 先看范围），并附实测数字（19 万行 / 约 2 分钟）。
+
+### 记一条关于环境的边界
+
+本轮开头裸跑 `httpx.Client()` 又崩溃了，提示 `Invalid port: ':1]'`——正是第一轮修的那个问题。这不是回归：修复挂在 `src/__init__.py` 与 `periscope/__init__.py` 上，只有导入本项目才生效。裸 httpx 脚本、第三方代码不受保护。
+
+逐入口验证过：主流水线、MCP 服务、Web 面板、话题检索、微信与 Webhook CLI 六个真实入口导入后 httpx 都可用；`probes/` 与 `scripts/` 里没有绕过本项目直接裸用 httpx 的脚本。Python 保证包 `__init__` 先于任何子模块执行，所以从本项目包下起的任何导入都在保护范围内。
+
+### `duplicate rate` 这个标签是错的
+
+上一轮真实运行打印 `duplicate rate: 0.0%`，我当时没深想。这轮用一个受控实验量了一下：构造**五条完全相同的稿件**（同标题、同正文，只有发布者和 URL 不同，即真实的「多家转载」形态），走真实入库路径 —— 结果报告 `duplicate rate: 0.0%`。
+
+因为公式是 `(offered - new) / offered`，它衡量的是「有多少行已经在库里逐字存在」，而不是「有多大比例的内容是重复报道」。每份转载都有独立的 id 和 URL，所以它永远是 0。真正的重复折叠发生在聚类里，那条线一个字都没提。
+
+标签改为 `already stored: N%  (… exact repeats; syndicated copies are counted by clusters, not here)`。加了 `tests/test_ingest_summary.py` 钉住两件事：五份转载入库时这个数字必须是 0%（证明它测的不是转载），以及 `recompute_clusters` 之后必须塌缩成 1 个簇（证明真机制有效）。都做了变异测试。
+
+### 来源统计少报了 65 个源
+
+真实运行打印：
+
+```
+来源：109 个纳入计划，11 个返回资料，33 个未赶上预算
+```
+
+109 − 11 − 33 = 65 个源去向不明。它们既不是「返回了」也不是「超预算」，而用户面对这句话无法判断是坏了还是本来就空。
+
+状态集合本来是完整的（`ok` / `empty` / `partial` / `failed` / `timeout` / `over_budget` / `skipped`），只是渲染层只显示了其中三项。补齐后同一次查询打印：
+
+```
+来源：109 个纳入计划，10 个返回资料，61 个结果为空，5 个失败/超时，33 个未赶上预算
+  失败/超时的源：arxiv_ai, openalex, crossref_works, langchain_blog, langchain_changelog
+```
+
+**109 = 10 + 61 + 5 + 33**，并且把失败的源点了名——「有源坏了」变成了一条可以追的线索。新增 `tests/test_topic_source_report.py`（4 项）：四个桶必须加回计划总数、失败的源必须被点名、`skipped` 不参与预算算术、三数版本不许回来。
+
+### 记一条 Windows 输出陷阱
+
+用 PowerShell 的 `>` 重定向抓 CLI 输出得到的是 UTF-16LE，看上去像乱码。这不是程序的缺陷：`force_utf8_output()` 调 `sys.stdout.reconfigure(encoding="utf-8")`，本身正确；是 PowerShell 的 `Out-File` 默认用 UTF-16 写文件。用管道或 `cmd /c` 就能拿到 UTF-8。记在这里，免下一次把它误判成编码 bug。
+
+### 缺一个环境变量，agent 被告知「服务器内部错误」
+
+MCP 的 `_err()` 把一切非 `McpError` 的异常压成 `PS_INTERNAL_ERROR`，`details` 留空。而缺 API key 在 `create_ai_client` 里抛的是普通 `ValueError` —— 于是「设一个环境变量」这个一次性配置步骤，被报告成「服务器坏了」。
+
+这对 agent 尤其致命：它没有 traceback 可读，只有这个 JSON。它看到 `PS_INTERNAL_ERROR` 的合理反应是重试或放弃，而正确反应是去设变量。
+
+端到端实测确认了整条链路：`ps_run_pipeline` 抓取成功（4 条 RSS），评分阶段抛 `ValueError`，修复前 agent 看到 `PS_INTERNAL_ERROR` + `details: null`；修复后看到 `PS_MISSING_API_KEY` + `{"hint": "Export the environment variable named by ai.api_key_env…", "fixable_by": "configuration"}`。
+
+分类按**消息**而不是类型判定，并且故意收窄：AI client 里 `ValueError` 有十几种用途（`azure_endpoint_env is required`、`Unsupported AI provider`），一律当配置问题会把真 bug 说成「去设个变量」。测试逐条钉住了这个边界。
+
+过程中还查明一件不是 bug 的事：`ps_score_items` 在构建 AI client 之前先检查 `raw` 阶段产物，所以假 `run_id` 会先命 `PS_STAGE_NOT_FOUND`——它自己走不到缺 key 的路径，`ps_run_pipeline` 才能。
+
+### MCP 错误码：从 7 个有文档到 20 个全覆盖
+
+上一条需要 `PS_MISSING_API_KEY` 这个码存在于文档里，否则 agent 拿到了也查不到含义。补的时候顺手对了一次账：**服务端能产生 20 个 `PS_*` 码，指南里只列了 7 个**。`PS_REPO_NOT_FOUND`、`PS_SECRETS_NOT_FOUND`、`PS_BACKEND_UNAVAILABLE` 这些正是 agent 最可能撞上、也最需要知道怎么办的。
+
+补齐成一张 20 行的表，每行写「含义 + 该怎么办」。加两条护栏：文档里的码必须真实存在；服务端发出的码必须有文档。两个方向都堵上。
+
+### AI 全线失败被报告成「运行成功」
+
+这一轮第一次真正跑通了带 AI 的完整日报流水线（`data/.deepseek_api_key` 会被 `create_ai_client` 回退读取，所以有 key 可用）。用错误的 provider 配置跑，得到的是：
+
+```
+Analyzed 41 items with AI
+Selected 0 items with profile filters
+Periscope completed successfully!     <- 退出码 0
+```
+
+而日志里 `AuthenticationError` 出现了 **41 次**，每一条都失败了。这句话对运维是灾难性的：一个看到「completed successfully」的人不会再去翻日志。
+
+根因在**两层各自吞掉异常**：`ContentClassifier.resolve` 捕获认证失败后降级成「用默认 profile，confidence 0」，上一层的分析器根本不知道下游已经挂了；`ContentAnalyzer.analyze_batch` 又对每条 `except Exception` 记一条日志继续，于是「41 条全挂」和「1 条挂了」在结果上完全一样。
+
+修法定义了一个跨两层共用的判定 `_is_fatal_ai_error`：认证 / 权限 / 连接类错误是**服务问题**，不是**条目问题**，两层都要放行。逐条容忍保留给「响应无法解析」这类真正的单条噪声（实测该路径会降级到默认分数并继续，不该中止）。
+
+判定要穿透 tenacity 的包装：`RetryError` 的消息只有一个 future repr，真正的原因在 `__cause__` 里，所以沿 cause 链走。
+
+修完用同一份坏配置重跑：
+
+```
+Error: AI analysis aborted at hackernews:story:51012156:
+   Client error '401 Unauthorized' for url 'https://apihub.agnes-ai.com/v1/chat/completions'
+警告: 本轮已采集并入库的条目不会丢（看 ...corpus.db）；AI 调用全部失败，
+   通常是 key 无效、余额不足或模型名不对；检查 ...config.json 里的
+   ai.provider / ai.model / ai.api_key_env。
+```
+
+退出码 **1**，原因具体到 HTTP 401，且明确告诉用户已采集的数据不会丢。顺带暴露了真实配置问题：配置指向的是 agnes 而手上是 deepseek 的 key。
+
+`tests/test_ai_outage_reporting.py`（11 项）钉住四件事：分类器不得吞认证失败、全挂必须中止、坏响应不中止整批、`RetryError` 的 cause 要被穿透。用假 client 时踩了两次坑——先按 prompt 文案区分分类/分析调用（文案随 profile 变，判错），后改为按调用顺序，都记在测试注释里。
+
+### 照文档复制的 `.env` 看起来「已配置」，其实是占位符
+
+文档第一步就是 `cp .env.example .env`。那份文件里十个 key 全都是**非空**模板值（`xxx`、`sk-xxx`、`sk-ant-xxx`、`re_xxx`、`ghp_xxx`）。任何只判断「字符串非空」的代码都会认为项目已配置完毕，于是让用户一路跑到网络层，拿到 401。
+
+对用户的观感是「我的 key 好像不对」，而事实是「你还没设过 key」。上一轮真实跑出的 401 就是这么来的——不是 key 坏了，是配置指向 agnes 而手上只有 deepseek 的。
+
+修法是在 `_resolve_api_key` 里识别模板值（以 `xxx` / `your_api_key` / `changeme` 等结尾，或 `none` / `todo`），当作「未配置」处理，走既有的可读提示分支。判定不能误伤真 key，所以另有一组真实形态（`sk-proj-…`、`dsk_…`、`ghp_<40 hex>`）断言必须通过。
+
+实测同一份坏配置：
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| 耗时 | ~2 分钟（40 次 401 重试） | **9 秒** |
+| 退出码 | 0（假成功） | **1** |
+| 提示 | `401 Unauthorized` | `Missing API key … Set AGNES_API_KEY=your_api_key in .env` |
+
+`tests/test_api_key_placeholders.py`（20 项）里有一条直接拿 `.env.example` 当 fixture：以后那个文件新增任何 `*_API_KEY=zzz` 形态的占位，测试会自动发现它没被识别。变异测试确认：把判定改回 `if api_key:`，端到端那条立刻红。
+
+`.env.example` 顶部也补了两行说明，免得读者以为那些值是能用的。
+
+### Web 面板：第一次用真实浏览器验证渲染
+
+面板的 43 KB `index.html` 此前只有两类检查——API 返回什么、脚本能否通过 `node --check`。**没有一条测试打开过页面**。所以模板丢字段、选择器对不上 id、脚本在首个 `fetch` 之前抛错，全都能通过。
+
+用 Playwright + Chromium 真的跑了一遍，立刻遇到一个「看着像 bug、其实不是」的岔路：着陆页是调查视图，`loadItems()` 已经把 3 条数据渲进 DOM，但 `#items` 与 `.item` 都是 `visible=False`、`box=None`，`body.inner_text()` 只有 307 字符、不含任何条目文字。
+
+差别在于**「在 DOM 里」不等于「用户看得见」**。真正的问题是：点「资料库」之后它显示吗？实测点击后 `#items` 可见、`.item` 可见、正文含「固态电池」、无 console 错误——面板是好的。
+
+这个岔路本身值得固化成测试：`tests/test_web_panel_render.py`（2 项）断言的是**可见性而非存在性**：
+
+- 着陆页 `#items` 必须不可见（否则说明默认视图逻辑变了），导航到 library 后必须可见且正文含种子数据、console 无错误；
+- 在搜索框输入并回车后，页面文字与 `/api/search` 的 `count` 一致。
+
+用 `pytest.importorskip` 与 `pytest.skip` 处理浏览器缺失：这是回归守卫，不是面板唯一的保障。
+
+变异测试确认有牙：把 `setView` 里 `$('#workGrid').hidden=!['research','library'].includes(name)` 改成恒 `true`，测试准确报 `the library view is selected but the item list is still hidden`。
+
+过程中还复现了本机的一个环境坑并绕开：Playwright 默认往系统 `%TEMP%` 写 `playwright-artifacts-*`，这台机器上被沙箱拒绝（`EPERM: mkdtemp`）。项目里已有 `periscope/collection/platforms/browser.py::ensure_env`，但它用 `setdefault`，而继承来的 `TEMP` 已经存在、优先级更高——所以要先 `ensure_env()` 再强制覆盖三个变量。
+
+### 调查流程第一次端到端真跑：被 SSRF 拦了，却没人知道
+
+`tests/test_investigation_api.py` 用 `monkeypatch.setattr(web, "stream_crawl", collect)` 替换掉真实采集器，`tests/test_investigation_panel.py` 在浏览器层拦截 API 返回假数据。**真实的「路由 → runner → 采集器 → 存储 → 证据接口」这条链从未完整跑过。**
+
+启动真实服务、经 HTTP 提交一轮调查后，得到的是：
+
+```
+[0s] status=partial events=0
+...55 秒过去，一动不动...
+rounds: 0     语料: 0 条
+```
+
+状态在 **0 秒**就变成 `partial`，说明采集器立刻结束了。下钻三层才拿到真相：
+
+| 层 | 看到的东西 |
+|---|---|
+| `stream_crawl` | `CollectionIncomplete: crawl incomplete` |
+| `crawl_async` 的 per-URL report | `blocked` / `Destination resolves to a non-public address: 127.0.0.1` |
+| 结论 | SSRF 防护**正确拒绝**了回环地址（我用本地 fixture 当种子，本身不合法） |
+
+所以防护没问题，**问题在报告**：`periscope/investigations/crawl.py` 把引擎算好的 `blocked` 与具体原因，压成了一句话 `"crawl incomplete"`。用户看到 `partial + events=0 + 0 条`，无从知道是被安全策略挡下的、还是源坏了、还是网络不通。
+
+修法是让那句异常带上引擎已经记下的 status 与 error，最多四条并截断。修完同一个用例报：
+
+```
+CollectionIncomplete: crawl incomplete: blocked:Destination resolves to a non-public address: 127.0.0.1
+```
+
+`tests/test_crawl_failure_reason.py`（2 项）钉住「必须带阶段与原因」和「消息长度有上限」（多 seed 时可能同时被拦，不能无限拼）。变异测试确认：把那句改回笼统版本，测试立刻报 `the reason was discarded again: 'crawl incomplete'`。
+
+顺带纠正一处我自己的误判：先前用 `src.url_security.validate_http_url` 测回环地址，它放行了，我一度以为 SSRF 防护没生效。实际防护在爬取引擎里调的是 `validate_public_http_url`，更严格。两个函数职责不同，不是漏洞。
+
+### 真实多源调查跑通了，但重开调查是空的
+
+上一轮用本地 fixture 种子跑调查，被 SSRF 正确拦下。这一轮不带种子，走真实的 `stream_auto_search`：V2EX + HN + 目录源 + 公网搜索 + 搜索 API 全并发。
+
+结果健康：**50.9 秒内产出 100 个事件、320 条入库**，来源分布合理（google_news 120 / v2ex 57 / twitter 47 / github 32 / hackernews 26 / bilibili 21 / rss 17），`status=partial` 且 error 里逐条写明哪些源为什么没凑齐（`zhihu_search:unsupported_target`、`bili_search:discussion_http_412` 等）。这条链路是好的，上一轮修的原因上报也在生效。
+
+但顺着查下去发现一个真问题：**重开一个已完成的调查，历史是空的**。
+
+面板加载历史只调 `GET /api/investigations/{id}`，而这条路由把轮次直接从 `get_round()` 返回——它只读 `investigation_rounds` 表。实测同一轮：数据库里有 **209 个事件和 175 条证据引用**，而详情载荷里每个轮次既没有 `references` 也没有任何证据。用户点开历史，时间线一片空白。
+
+`references` 是面板接着去 `/api/evidence/{object_id}?version=…` 取快照的唯一线索，没有它连"有没有证据"都无从判断。
+
+修法：`investigation()` 给每个轮次附上 `references`（指向证据版本）和 `event_count`（事件数量摘要）。**不内嵌全部事件**——那会让载荷随采集量增长，而且实时端点 `/api/investigation-rounds/{id}` 已经在分页返回事件。修完同一次请求返回 `references: 175`。
+
+`tests/test_investigation_history_payload.py`（4 项）钉住：引用必须带上、事件只做摘要不内嵌、没有证据时是空列表而非缺失、载荷必须可 JSON 序列化（sqlite Row 漏出去会让路由 500）。变异测试确认：把 `record["references"] = ...` 那行抹掉，测试立刻报 `the round carried no evidence references, so history would be empty`。
+
+写测试时踩了两次小坑，都是项目真实的约定：`finish_round` 的终态词是 `completed` 不是 `complete`；证据版本要经 `EvidenceVersions` 建表，`Corpus` 上并没有现成的版本查询方法。
+
+### 上一轮的判断是错的：前端根本不读 round 上的 references
+
+上一轮给 `investigation()` 的每个轮次加了 `references`，理由是"面板靠它去取证据"。用真实浏览器跑完才发现**这个理由不成立**：前端 `loadInvestigation()` 把每个轮次映射成 `{...round, evidence: new Map()}`，然后 `readRound()` 自己去分页拉 `/api/investigation-rounds/{id}?after=N`，从**事件的** references 构建 `round.evidence`。轮次上那个字段从头到尾没被读过。
+
+于是重点变成真问题：历史加载在浏览器里到底能不能显示证据。答案是可以 —— 3 条资料的标题全部出现，轮次渲染为「本轮已完成 · 3 条资料」，无 console 错误。
+
+上轮那个字段留着不再是无用：它让"这一轮有什么"在没有事件流的情况下也能读，且 `event_count` 给了不拉事件就能知道的规模。但它**不是**历史可见性的关节点，这份说明纠正了当时的归因。
+
+### 一条坏快照曾让整列证据变成 500
+
+第一次浏览器验证时出现 3 个 `500 (Internal Server Error)`，证据标题一条都没渲染出来。追下去是 `get_version()` 里 `json.loads(row[0])` 没有保护：我构造的 fixture 把时间戳写进了 `snapshot_json` 列，解析抛 `JSONDecodeError`，直接穿过路由的 `None` 分支变成 500。
+
+**测试数据写错是我的问题**，但它暴露的健壮性缺口是真的：只要库里有一条快照读不出来（磁盘损坏、旧版本迁移、手工导入），`/api/evidence/{object_id}` 就对**每一条**引用返回 500 —— 面板一次请求整轮的所有引用，于是一条坏数据让整列空白。
+
+修法：解析失败返回 `None` 并记一条 warning，走路由已有的 404 分支。语义也对：这个版本显示不出来，不是服务器坏了。
+
+`tests/test_evidence_snapshot_robustness.py`（7 项）覆盖正常读取、四种损坏形态（时间戳串、半截 JSON、空串、尾部多余字符）、缺失版本、以及「三条引用里坏一条，另外两条照常返回」。变异测试确认：把 `except (json.JSONDecodeError, TypeError)` 换成 `except (KeyError,)`，测试立刻抛 `JSONDecodeError`。
+
+### 研究视图：加载失败时什么都不发生
+
+研究视图此前只被 session 对象的单测覆盖，没人打开过页面。真实浏览器跑下来，正常路径是好的：会话标题、状态行、报告正文、`turns` / `draft` / `pending_requests` 全部渲染，无 console 错误。
+
+坏的是失败路径。`showSession()` 写成 `try{...}finally{...}`，**没有 `catch`**：
+
+```js
+}finally{
+  if(ticket===sessionRequest){sessionLoading=false;updateResearchControls()}
+}
+```
+
+于是 `/api/research/{id}` 返回 404 时，Promise 直接 reject 出函数，界面上**什么都不会发生**——文档里还留着上一个会话的内容，而用户看不出这是"加载失败"还是"这个会话就长这样"。同一个文件里 `ask`、`stepRound`、`doImport` 都有 `catch(e){ toast(e.message) }`，只有这一处漏了。
+
+补上 `catch` 并走同一个 `toast`。对一个失效的书签或已被删除的会话，这是唯一的反馈渠道。
+
+`tests/test_research_view_render.py`（2 项）用真实浏览器钉住：会话能到达页面（标题 / 状态行 / 报告非空 / 无 console 错误），以及**未知会话必须弹 toast**。
+
+写这条测试时第一版是错的，值得记下来：最初只断言"标题没被改坏"，做变异测试时把 `catch` 换成静默吞掉，**测试照样通过**——因为静默失败同样不改标题。改成断言 `#toast` 有文本且带 `show` 类之后，变异才会红：`the failed load produced no toast; the user sees nothing and cannot tell a stale bookmark from a working session`。
+
+教训是具体的：断言"某件坏事没发生"远不如断言"该发生的反馈发生了"。
+
+### 核对过但未改动的一处
+
+`subquestions` 在探针里看起来是空的，实际是探针没打印，真实载荷里有 1 条（status `open`），与报告的"0/1 个子问题已回答"一致。没有模型时研究流程正确降级为"缺少模型调用预算或语料证据"，这是设计行为。
+
+### 三端一致性：第一次比较「答案」而不只是「签名」
+
+`tests/test_mcp_parity.py` 比对的是**签名**——每个声明参数都被转发、预览走同一个校验模块。没人比对过三个入口对同一个问题给出的**结果**。排序、limit 语义、count 定义任何一处分歧，那些测试都照样绿。
+
+用同一份 5 条语料、同一个查询 `固态电池`、同样的 limit=3，把 MCP（`PipelineService.corpus_search`）、Web（`/api/search`）、CLI（`periscope-topic --cached-only`）都跑了一遍：
+
+```
+MCP: ['固态电池量产进展 0', '…1', '…2']  trust 一致到小数点后 13 位
+Web: 完全相同
+CLI: 共 3 条（3 条带正文…），[1][2][3] 顺序相同
+```
+
+再把边界也压一遍：limit=1、limit 大于语料量、零命中、六条同标题同正文的并列排序 —— **四个场景全部一致**，包括 id 与顺序。README 说的「三端工具链」是站得住的。
+
+`tests/test_three_surface_parity.py`（6 项）把这件事钉住：MCP 与 Web 在 limit 1/3/20 下必须返回相同 id 与相同顺序；CLI 打印的条数必须与 Web 一致；零命中三端都是 0；超量 limit 不补不截不报错。变异测试确认：把 MCP 的结果列表反转，立刻报 `the two surfaces disagree on order at limit 3`。
+
+过程中两处误判，都是调用方式而非产品问题：
+- MCP 工具**直接以 Python 调用**时返回 envelope dict，只有经 MCP 协议（FastMCP 包装）才返回 `content` 数组。我先按协议形状解析，json 直接报空。
+- `PipelineService.corpus_search` 是**同步方法**，套上 `asyncio.run` 会得到 `a coroutine was expected, got {...}`。
+
+还有一处看着像分歧、查证后不是：CLI 报「0 条带正文」而 MCP/Web 有内容。原因是 CLI 的「带正文」阈值是 400 字，我给的测试文档只有 300 字。**统计口径不同，不是数据不同。**
+
+### 日报产物第一次逐字检查：源文本注入
+
+日报会投递到邮件、飞书、钉钉、Slack、Discord 和面板，内容来自任意公开网页。标题与正文里的 Markdown 或 HTML 在接收端会被渲染 —— 没人检查过最终产物长什么样。
+
+用七种恶意输入跑真实渲染：
+
+| 输入 | 输出 |
+|---|---|
+| `![x](javascript:alert(1))` | `\!\[x\]\(javascript:alert\(1\)\)` |
+| `<img src=x onerror="alert(1)">` | `&lt;img src=x onerror=&quot;alert\"` |
+| `title \| with \| pipes` | `title \| with \| pipes` |
+| 正文里 `\n\n> injected` | 换行与 `>` 均被转义，不成块 |
+
+**转义是正确的**，而且是两层：`ContentItem` 在模型层就拒绝非 http(s) URL（`javascript:` 连构造都不行），渲染层再做 HTML 实体 + Markdown 特殊字符 + 块起始字符转义。
+
+`tests/test_summary_escaping.py`（10 项）钉住四件事：没有存活的 `javascript:` 链接目标、原始 HTML 被实体化而非丢弃、换行开不出新块（引用/标题/列表/编号四种）、特殊字符被转义。另有一条自证：渲染结果必须是 Markdown 而不是 `DailySummaryView(` 的 repr —— 见下。
+
+写这条测试时踩了三个坑，都是「测到了假东西」：
+1. 先调 `build_view()` 并扫描返回值的 `repr`，七种载荷「全部命中」——**repr 本来就显示原始文本**，这不是注入。
+2. 改调 `generate_summary()` 却忘了 `await`，于是所有断言都在一个 coroutine 的 repr 上空转，**全部通过**。
+3. 直到加上「结果必须是 Markdown、不含 `DailySummaryView(`」这条自证，才确认测的是真产物。
+
+变异测试确认有牙：把 `_escape_markdown` 改成 `return str(value)`，立刻报 `a javascript: URL survived into a Markdown link target` 与 `a raw <img> tag reached the document`。
+
+### Webhook 投递会把日报截短，然后什么都不说
+
+文档教的模板是 `#{summary?limit=3000&split=---}`。实测一份 3,835 字符的日报：`_truncate` 按 `---` 段落边界保留 31 段、**丢掉 9 段**，而消息里没有一个字说明它不完整。
+
+读者没有任何理由去别处找剩下的内容——一份悄悄少了四分之一条目的日报，比一份明确说「只发了这些」的短日报更糟。这和前面几轮那些「系统知道真相但不说」的问题同源。
+
+修法是 `_truncate` 接受一个 `notice` 参数，丢弃段时追加说明（含丢弃数量），`_render` 传入默认文案。三处约束都写进了实现：
+
+1. 提示不能把消息顶出 `limit`，否则**恰好在这条限制存在意义的长消息上**投递失败；
+2. 提示不能挤掉正文；
+3. 两者放不下时，正文优先。
+
+第 2、3 条不是设计出来的，是**被既有的两条测试逼出来的**：`test_key_with_limit_and_split` 用 `limit=5` 截 `aaa---bbb`，我第一版按「先扣掉提示长度」处理，结果正文被清空、只剩一句道歉。既有测试抓住了它。
+
+`tests/test_webhook_truncation.py`（8 项）覆盖：无丢弃时不加提示、提示写明丢弃段数、结果始终 ≤ limit、极小 limit 不崩、自定义文案、截断不切断段落、无 limit 时原样输出、缺值时保留占位符。变异测试确认：把 notice 改回空串，立刻报 `the payload was silently truncated`。
+
+顺带纠正两处我自己的误判：
+- 先以为「截断会切断 Markdown 链接」，实测 `split=---` 按段落边界切，从不切进链接内部。
+- 又以为「示例配置没配 limit，所以 `_truncate` 不会被调用」，查文档才发现推荐模板就是 `limit=3000&split=---`。
+
+### Perplexity 式问答：`periscope-ask`
+
+目标能力落地为一条命令：
+
+```bash
+periscope-ask "2027考研"
+```
+
+实测输出（本地语料，Comate 生成）：
+
+```
+问题：2027考研
+
+  2027年全国硕士研究生招生考试初试已于2026年12月19日至20日举行[3][7]。网上报名时间为
+  2026年10月15日至10月24日，预报名为10月9日至10月12日[3][7]。统计显示报名人数为347万
+  [2][4][6][8]，较2026年增加约4万人[1][5]。不过也有分析指出，2027年起网上报名由两次分段
+  确认简化为一次完成，报名口径发生变化，考虑这一因素后实际增量几乎可以忽略[5]…
+
+  来源：
+  [1] 研后规划…  news.sdust.edu.cn · 2026-12-22
+  [3] 2027年研考时间，定了！  jiaotiju.ahsz.gov.cn · 2026-09-25
+```
+
+具备的特征：顶部直答、行内 `[n]`、末尾来源（标题/域名/日期/链接）、**主动指出口径变化使反弹被高估**、明确说明哪些信息证据未覆盖。
+
+### 三处保护性设计
+
+1. **编造的引用编号会被剥除**，并在文末注明「模型引用了不存在的编号 X，已移除」；
+2. **编号重排到 1..k**。模型看到的是按排名编号的证据，跳过一些就会输出 `[1][2][3][5][6][7]`，而来源清单若跟着留洞，读起来像「漏了四条」——那是反的。正文与清单一起重排，两者永远一致；
+3. **没有可用正文就不作答**，返回 `evidence_insufficient` 而不是用标题拼一句话。
+
+### 一次架构红线，被测试当场拦下
+
+第一版把 `--answer` 加在 `periscope/cli/topic.py` 里，直接 `import src.ai.client`。三条测试立刻红：
+
+```
+topic.py imports A: [(101, 'src.ai.client'), (105, 'src.storage.manager')]
+```
+
+`periscope/` 是采集层，必须能脱离产品层使用；边界由 `tests/test_b_import_boundary.py` 守着，方向只能是 `src -> periscope`。
+
+改为在 `src/` 侧实现：`src/ask.py` 做入口适配，`src/ai/answering.py` 放提示词与引用卫生，检索复用 `periscope.topics.service`。反向再检查一遍——`periscope/` 里没有新增任何 `src` 依赖。
+
+`src/ask.py` 因此成为第四个被允许的入口适配器（与 web / mcp / file_utils 同类），测试注释里写明了理由。
+
+### 顺带修掉的两处
+
+- 一个仅限该提供方的会话环境变量被代码读取却没有文档，环境变量护栏抓到，已补进配置指南（随提供方移除，两者现已同时退场）。
+- 一条脚本数量护栏把数字写死成 7。新增 `periscope-ask` 后它红了——但那是在数数量，不是在验入口。改成「表被读到且含 `periscope`」，每个脚本本就由参数化用例逐个执行 `--help`。
+
+`tests/test_topic_answering.py`（15 项）覆盖引用剥除、编号重排、空证据、空回复、来源渲染，以及「答案引用了什么，清单就列什么」。变异测试确认：去掉重排，`test_a_gap_in_the_model_citations_is_closed_in_the_list` 立刻红。
+
+### 模型会编造「证据存在分歧」
+
+联网实测时，三份口径完全一致的材料（都写 10 月 15 日开始报名），答案里却出现了：
+
+> 证据对确认环节的表述并不一致
+
+这句话在任何答案里都是最有价值的一行——**当来源真的冲突时**。而在来源一致时，它同样是最有害的一行：读者无法分辨自己处于哪种情况，只能去逐条核对，等于把核查成本转嫁给了读者。
+
+原提示词只写了「证据冲突时明确说明」，没有禁止「不冲突时编造冲突」。补上第 4 条：
+
+```
+只有证据之间真的给出不同说法时才指出冲突，并且要说明具体是哪一条和哪一条不同。
+证据相互一致时，不得使用"表述不一致""存在分歧""说法矛盾""口径不一"这类措辞——
+编造冲突比漏掉冲突危害更大。
+```
+
+同时补第 5 条：证据没提到的内容直接说「证据未涉及」，不许用常识补全。
+
+### 代码侧不删句子，只做标记
+
+提示词不是保证。`answering.py` 里加了 `CONFLICT_MARKERS`（10 个措辞），命中时在 `reason` 里追加一句「答案声称证据存在矛盾（…），请对照下方来源核实」。
+
+**没有选择自动删除那句话**：来源真冲突时它是对的，删掉就把最有价值的信息抹掉了。这个函数分不清两种情况，读者能。
+
+修完重跑同一问题：`conflict phrases: none`，答案 247 字、5 条引用，全部可核对。
+
+`tests/test_answer_no_invented_conflict.py`（15 项）覆盖：提示词必须含禁令、必须允许真冲突并要求具体到条、10 个措辞逐个断言被标记且不被删除、无冲突时不误报、提示词确实送达模型。变异测试确认：把检测改成 `conflicts = []`，10 条参数化用例立刻红。
+
+### 整句中文问题查不到任何东西
+
+`--cached-only` 连续两次失败，第一次报 `本地 0 条`，追下去是检索层的两个独立问题。
+
+**问题一：整段中文被当成一个词。** 实测同一份 8 条语料：
+
+```
+'2027考研报名时间'  ->  terms ['2027', '考研报名时间']  ->  0 条
+'2027考研'        ->  terms ['2027', '考研']          ->  8 条
+'报名时间'         ->  terms ['报名时间']              ->  6 条
+```
+
+语料里没有「考研报名时间」这九个字连写的句子，所以 AND 匹配全落空。数据一直在，是查询方式把它挡在外面。
+
+第一个尝试是**把子串加进词表**——失败，而且显然会失败：`build_match` 用 AND 连接，加词只会让条件更严，实测仍然是 0。这个改动已完整回退。
+
+正确做法是在 `search()` 内部加**两级回退**：精确词无命中时，把最长那个词拆成 3 字与 2 字滑窗，用 **OR**（不是 AND）再查一次，命中就采用并记一条说明。原有的「多词无交集改用最长词」回退正好在它前面，两段串起来。
+
+**问题二：计数与检索口径不一致。** `local_lookup` 的命中数走自己的 FTS COUNT，不知道 `search()` 里发生了回退，于是又出现「共 7 条 … 本地 0 条」——这个矛盾在第 4 轮为短词路径修过一次，现在长词路径以新形态复发。补一条：FTS 计数为 0 但手里有行时，以行数为下限。
+
+修完：`2027考研报名时间` 从 0 条变 7 条，`--cached-only` 端到端返回 `本地 7 条`、4 条引用、352 字答案、退出码 0。
+
+`tests/test_local_substring_fallback.py`（5 项）覆盖整句命中、短查询不误触回退、滑窗长度与去重、计数与行数一致。变异测试确认：把回退改成 `if False`，两条立刻红。
+
+### 三处我自己造成的问题
+
+1. **测试污染全局状态**：fixture 直接赋值 `corpus_search.CORPUS`，用完不恢复，导致整个 `test_retrieval_quality.py` 报「unable to open database file」。改用 `monkeypatch.setattr`，它负责还原。
+2. **文档守卫抓到两次**：先在 `src/ask.py` 的 docstring 里写了另一个命令的选项名，守卫把它们算给了 `periscope-ask`；改写后又用了「双横线 token」这个字面说法，守卫同样当成真实标志。两次都改措辞，没动守卫——它是对的。
+3. **`ingest --only` 与 run 记录格式不符**：`operations.ingest` 期望行数组，run 记录是带 `rows` 字段的信封，遍历时拿到的是 `'version'`、`'topic'` 这些字符串键，报 `AttributeError: 'str' object has no attribute 'get'`。改用 `periscope.topics.persistence.ingest_run`，它就是为 run 记录写的。
+
+### Comate 流式
+
+`stream_complete` 已实现并实测：118 chunk、`text/event-stream`、`[DONE]` 正常。但**收益很小**——首 token 2.83 秒、全文 2.98 秒，模型先花 2.8 秒推理再一次性吐出。已接入 `periscope-ask`（`--no-stream` 可关），价值在于慢调用不再像卡死。
+
+### 额度耗尽时，网关的错误通知被当成了答案
+
+多领域验证（固态电池、人形机器人）时，两次运行都返回 `unverified`、125 字、0 引用。打开正文一看：
+
+> 您的额度或权益不可用，可联系管理员确认<comate-provider-notice deny_reason="PERSONAL_CREDITS_EXCEEDED">
+
+**网关在额度耗尽时返回 HTTP 200，`content` 是一段服务通知。** 管道把它当成完整回答，剥不出引用就标 `unverified`，用户看到的是一句客服话术冒充模型输出。
+
+修法：`_provider_error()` 检测三个标记（`comate-provider-notice`、`deny_reason=`、`额度或权益不可用`），`complete()` 在返回前检查，`stream_complete()` 在每个增量上检查——流式版本会在通知开头就中止，而不是把服务话术当成内容 yield 给已经打印出来的读者。
+
+（当时补了 3 项测试固定这一行为；该提供方后来整体移除）：检测器命中通知、放过正常答案、容忍跨 chunk 的部分内容；`complete` 与 `stream` 收到通知都抛出统一的不可用异常（提示额度或权限不可用）并说明「本次调用未消耗在模型上」。
+
+实测确认：月额度 33330/2000，剩余 0。Comate 本月无法再生成，等下月重置——但管道本身在额度耗尽时的行为现在是正确的：明确报「额度不可用」，而不是编造一个引用空白的假答案。
+
+---
+
 ## 已合入 main（2026-10-01）
 
 ```

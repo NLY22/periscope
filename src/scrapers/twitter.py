@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from html import unescape
 from typing import List, Optional
 
-from dateutil.parser import isoparse
 import httpx
 
 from .base import BaseScraper
@@ -288,7 +287,13 @@ class TwitterScraper(BaseScraper):
                     created_at_str, "%a %b %d %H:%M:%S %z %Y"
                 )
             except ValueError:
-                published_at = isoparse(created_at_str)
+                # `datetime.fromisoformat` covers every ISO-8601 shape an Apify
+                # actor returns, including a trailing `Z` and fractional seconds
+                # (3.11+). `dateutil.parser.isoparse` was the only thing this
+                # project used that package for, and it accepts nothing wider:
+                # both reject `Jan 15 2024`, so this is a drop-in replacement
+                # rather than a narrowing of what can be parsed.
+                published_at = datetime.fromisoformat(created_at_str)
 
             if published_at.tzinfo is None:
                 published_at = published_at.replace(tzinfo=timezone.utc)

@@ -26,16 +26,71 @@ deleted — independent-source counting needs the duplicates to remain).
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urlsplit
+from uuid import uuid4
 
-from periscope.search.identity import community_source_key
-from ..models import ContentItem
+from ..models import ContentItem, SourceType
 from .sections import claimable_of, claimable_text, marker_sections_to_model
 from .simhash import cluster_pairs, fingerprint
 from .trust import compute_features, publisher_of, trust_score
+
+
+def backup_sqlite_db(
+    db_path: Path | str,
+    conn: sqlite3.Connection,
+    *,
+    prefix: str = "before-evidence-",
+) -> Path:
+    """Create an atomic SQLite backup copy in a sibling ``backups/`` directory."""
+    folder = Path(db_path).resolve().parent / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    destination = folder / (prefix + uuid4().hex + ".db")
+    backup = sqlite3.connect(str(destination))
+    try:
+        conn.backup(backup)
+    finally:
+        backup.close()
+    return destination
+
+_COMMUNITY_MIGRATION_SOURCES: dict[str, SourceType] = {
+    "zhihu.com": SourceType.V2EX,
+    "weibo.com": SourceType.TWITTER,
+    "bilibili.com": SourceType.BILIBILI,
+    "xiaohongshu.com": SourceType.BILIBILI,
+    "douyin.com": SourceType.BILIBILI,
+    "kuaishou.com": SourceType.BILIBILI,
+    "v2ex.com": SourceType.V2EX,
+    "news.ycombinator.com": SourceType.HACKERNEWS,
+    "github.com": SourceType.GITHUB,
+    "stackoverflow.com": SourceType.V2EX,
+    "csdn.net": SourceType.V2EX,
+    "juejin.cn": SourceType.V2EX,
+    "reddit.com": SourceType.REDDIT,
+}
+
+
+def _legacy_community_source_type(raw_url: str) -> Optional[SourceType]:
+    """Map legacy web-crawled/search URLs from known community venues to their family."""
+    try:
+        parsed = urlsplit(raw_url)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return None
+    if host == "github.com":
+        if re.match(r"^/[^/]+/[^/]+/(?:issues|pull|pulls|discussions)(?:/|$)", parsed.path):
+            return SourceType.GITHUB
+        return None
+    for domain, source_type in _COMMUNITY_MIGRATION_SOURCES.items():
+        if host == domain or host.endswith("." + domain):
+            return source_type
+    return None
 
 SCHEMA_VERSION = 4
 
@@ -234,9 +289,6 @@ class Corpus:
 
     def _backfill_community_search_results(self) -> None:
         """Correct old crawler/search community rows without deleting source text."""
-        from periscope.collection.families import SOURCE_KEY_TO_SOURCE
-        from types import SimpleNamespace
-
         marker = "community_search_results_v1"
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -249,13 +301,16 @@ class Corpus:
                 except (ValueError, TypeError):
                     continue
                 if (isinstance(metadata, dict) and metadata.get("source_key") in {"web_crawl", "public_web", "dsapi"}
-                        and community_source_key(row["url"] or row["locator"])):
+                        and _legacy_community_source_type(row["url"] or row["locator"])):
                     candidates.append((row, metadata))
             if candidates:
-                from periscope.evidence.versions import backup_corpus
                 source = sqlite3.connect(str(self.path))
                 try:
-                    backup_corpus(SimpleNamespace(path=self.path, _conn=source))
+                    versions_mod = sys.modules.get("periscope.evidence.versions")
+                    if versions_mod is not None and hasattr(versions_mod, "backup_corpus"):
+                        versions_mod.backup_corpus(SimpleNamespace(path=self.path, _conn=source))
+                    else:
+                        backup_sqlite_db(self.path, source)
                 finally:
                     source.close()
             for row, metadata in candidates:
@@ -268,7 +323,7 @@ class Corpus:
                 for section in sections:
                     if section.get("tier") == "primary":
                         section["tier"] = "community"
-                family = SOURCE_KEY_TO_SOURCE.get(community_source_key(row["url"] or row["locator"]))
+                family = _legacy_community_source_type(row["url"] or row["locator"])
                 source_type = family.value if family else row["source_type"]
                 first = sections[0] if sections else {}
                 provenance = first.get("provenance") if isinstance(first.get("provenance"), str) else "author"

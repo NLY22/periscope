@@ -44,6 +44,10 @@ def terms_of(topic: str) -> list[str]:
 
     中文没有空格分词，`人形机器人` 就是一个词；英文数字要单独切出来，
     否则 `DeepSeek R1` 会变成一个 11 字的串，短语匹配反而更差。
+
+    过长的中文串会补上它的滑窗子串（长度 2.._MAX_CJK_TERM），因为整串在语料
+    里几乎不会逐字出现。原串**仍然保留**并排在最前：命中时可以给出更精确的
+    bm25 分；子串只是让检索不至于整段落空。
     """
     topic = (topic or "").strip()
     if not topic:
@@ -70,6 +74,29 @@ def build_match(terms: list[str]) -> tuple[str, list[str]]:
     return " AND ".join(fts_phrase(t) for t in usable), dropped
 
 
+#: Windows of this length are the searchable unit when a whole CJK run misses.
+_SUBTERM_SIZES = (3, 2)
+
+
+def _subterms(term: str) -> list[str]:
+    """Sliding windows of a CJK run, longest first, deduplicated.
+
+    Only for runs longer than the smallest window: a 2-character term has no
+    subdivision worth searching, and splitting it would return everything.
+    """
+    if len(term) <= min(_SUBTERM_SIZES):
+        return []
+    out: list[str] = []
+    for size in _SUBTERM_SIZES:
+        if size >= len(term):
+            continue
+        for start in range(0, len(term) - size + 1):
+            piece = term[start:start + size]
+            if piece not in out:
+                out.append(piece)
+    return out
+
+
 def _norm(s: str) -> str:
     """归一化：去掉所有空白，只保留实字符。
 
@@ -82,6 +109,21 @@ def _norm(s: str) -> str:
     中文没有词间空格，所以去掉空白不会把两个不同的词粘在一起。
     """
     return "".join((s or "").split())
+
+
+def _like_pattern(term: str) -> str:
+    """Escape SQLite LIKE wildcards so literal `_`, `%`, and `\\` match safely."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+_FTS_SELECT = """
+    SELECT i.id, i.title, i.publisher, i.source_type, i.published_at, i.url,
+           i.author, i.trust, LENGTH(COALESCE(i.content,'')) clen,
+           SUBSTR(COALESCE(i.content,''),1,400) snippet,
+           bm25(items_fts) bm
+    FROM items i JOIN items_fts f ON i.rowid = f.rowid
+"""
 
 
 def search(db: sqlite3.Connection, topic: str, limit: int,
@@ -110,15 +152,10 @@ def search(db: sqlite3.Connection, topic: str, limit: int,
         match = " AND ".join(fts_phrase(t) for t in long_terms)
         pool = max(limit * 20, 120)
         try:
-            rows = db.execute("""
-                SELECT i.id, i.title, i.publisher, i.source_type, i.published_at, i.url,
-                       i.author, i.trust, LENGTH(COALESCE(i.content,'')) clen,
-                       SUBSTR(COALESCE(i.content,''),1,400) snippet,
-                       bm25(items_fts) bm
-                FROM items i JOIN items_fts f ON i.rowid = f.rowid
-                WHERE items_fts MATCH ?
-                ORDER BY bm25(items_fts) LIMIT ?
-            """, (match, pool)).fetchall()
+            rows = db.execute(
+                _FTS_SELECT + "WHERE items_fts MATCH ? ORDER BY bm25(items_fts) LIMIT ?",
+                (match, pool),
+            ).fetchall()
         except sqlite3.OperationalError:
             rows = []
 
@@ -130,15 +167,12 @@ def search(db: sqlite3.Connection, topic: str, limit: int,
         # 命中（保内容量）。两部分各自有上限，合并后去重再重排。
         body_pool = max(limit * 15, 90)
         try:
-            body_rows = db.execute("""
-                SELECT i.id, i.title, i.publisher, i.source_type, i.published_at, i.url,
-                       i.author, i.trust, LENGTH(COALESCE(i.content,'')) clen,
-                       SUBSTR(COALESCE(i.content,''),1,400) snippet,
-                       bm25(items_fts) bm
-                FROM items i JOIN items_fts f ON i.rowid = f.rowid
-                WHERE items_fts MATCH ? AND LENGTH(COALESCE(i.content,'')) >= ?
-                ORDER BY i.trust DESC, clen DESC LIMIT ?
-            """, (match, MIN_BODY, body_pool)).fetchall()
+            body_rows = db.execute(
+                _FTS_SELECT
+                + "WHERE items_fts MATCH ? AND LENGTH(COALESCE(i.content,'')) >= ? "
+                "ORDER BY i.trust DESC, clen DESC LIMIT ?",
+                (match, MIN_BODY, body_pool),
+            ).fetchall()
         except sqlite3.OperationalError:
             body_rows = []
 
@@ -151,16 +185,12 @@ def search(db: sqlite3.Connection, topic: str, limit: int,
         title_rows: list = []
         for t in long_terms[:2]:
             try:
-                got = db.execute("""
-                    SELECT i.id, i.title, i.publisher, i.source_type, i.published_at, i.url,
-                           i.author, i.trust, LENGTH(COALESCE(i.content,'')) clen,
-                           SUBSTR(COALESCE(i.content,''),1,400) snippet,
-                           bm25(items_fts) bm
-                    FROM items i JOIN items_fts f ON i.rowid = f.rowid
-                    WHERE items_fts MATCH ?
-                      AND REPLACE(i.title, ' ', '') LIKE ?
-                    ORDER BY LENGTH(COALESCE(i.content,'')) DESC LIMIT ?
-                """, (match, "%" + _norm(t) + "%", title_pool)).fetchall()
+                got = db.execute(
+                    _FTS_SELECT
+                    + "WHERE items_fts MATCH ? AND REPLACE(i.title, ' ', '') LIKE ? ESCAPE '\\' "
+                    "ORDER BY LENGTH(COALESCE(i.content,'')) DESC LIMIT ?",
+                    (match, _like_pattern(_norm(t)), title_pool),
+                ).fetchall()
                 title_rows.extend(got)
             except sqlite3.OperationalError:
                 pass
@@ -180,19 +210,38 @@ def search(db: sqlite3.Connection, topic: str, limit: int,
             # 多词 AND 无交集：放宽到最长那个词
             longest = max(long_terms, key=len)
             try:
-                rows = db.execute("""
-                    SELECT i.id, i.title, i.publisher, i.source_type, i.published_at, i.url,
-                           i.author, i.trust, LENGTH(COALESCE(i.content,'')) clen,
-                           SUBSTR(COALESCE(i.content,''),1,400) snippet,
-                           bm25(items_fts) bm
-                    FROM items i JOIN items_fts f ON i.rowid = f.rowid
-                    WHERE items_fts MATCH ?
-                    ORDER BY bm25(items_fts) LIMIT ?
-                """, (fts_phrase(longest), pool)).fetchall()
+                rows = db.execute(
+                    _FTS_SELECT + "WHERE items_fts MATCH ? ORDER BY bm25(items_fts) LIMIT ?",
+                    (fts_phrase(longest), pool),
+                ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
             if rows:
                 notes.append("多词无交集，改用「%s」" % longest)
+
+        if not rows and long_terms:
+            # 仍然零结果：整段中文在语料里几乎不会逐字出现。
+            # 实测「2027考研报名时间」被切成 ['2027', '考研报名时间']，
+            # 而「考研报名时间」在库里不存在，于是 8 条命中全落空；
+            # 同一个库查「2027考研」能拿到 8 条、「报名时间」能拿到 6 条。
+            # 这里把最长的词拆成 3 字与 2 字滑窗，**任一命中即可**（OR 不是 AND：
+            # 拆开是为了放宽，加进 AND 只会更严）。
+            for term in sorted(long_terms, key=len, reverse=True)[:2]:
+                pieces = _subterms(term)
+                if not pieces:
+                    continue
+                match = " OR ".join(fts_phrase(piece) for piece in pieces)
+                try:
+                    rows = db.execute(
+                        _FTS_SELECT
+                        + "WHERE items_fts MATCH ? ORDER BY bm25(items_fts) LIMIT ?",
+                        (match, pool),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                if rows:
+                    notes.append("「%s」无整串命中，改用它的子串检索" % term)
+                    break
 
     if short_terms:
         # 短词必须走 LIKE。多个短词时要求**全部命中**，而不是任一命中：
@@ -203,9 +252,10 @@ def search(db: sqlite3.Connection, topic: str, limit: int,
         like_pool = max(limit * 40, 240)
         params_all: list = []
         for t in short_terms:
-            params_all.extend(["%" + t + "%", "%" + t + "%"])
+            pat = _like_pattern(t)
+            params_all.extend([pat, pat])
         and_cond = " AND ".join(
-            "(title LIKE ? OR content LIKE ?)" for _ in short_terms)
+            "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')" for _ in short_terms)
         params_all.append(like_pool)
         short_rows = []
         try:
@@ -223,10 +273,11 @@ def search(db: sqlite3.Connection, topic: str, limit: int,
         if len(short_rows) < limit and len(short_terms) > 1:
             # 严格 AND 太少：放宽到 OR 补充
             or_cond = " OR ".join(
-                "(title LIKE ? OR content LIKE ?)" for _ in short_terms)
+                "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')" for _ in short_terms)
             params_or: list = []
             for t in short_terms:
-                params_or.extend(["%" + t + "%", "%" + t + "%"])
+                pat = _like_pattern(t)
+                params_or.extend([pat, pat])
             params_or.append(like_pool)
             try:
                 extra = db.execute("""

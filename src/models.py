@@ -346,6 +346,9 @@ AI_PROVIDER_DEFAULTS = {
         "api_key_env": "AGNES_API_KEY",
         "base_url": "https://apihub.agnes-ai.com/v1",
     },
+    # No static key: the sid is read from the WPS login state at call time, so
+    # `api_key_env` stays empty on purpose (like ollama) rather than naming a
+    # variable nobody can set.
 }
 
 

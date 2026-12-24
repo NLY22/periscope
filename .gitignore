@@ -65,3 +65,7 @@ search_sites.json
 dom_report.json
 nohup.out
 *.log
+
+# runtime run artifacts
+data/mcp-runs/
+data/topics/

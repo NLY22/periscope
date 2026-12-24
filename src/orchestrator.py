@@ -6,13 +6,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
-from urllib.parse import unquote_plus, urlsplit
 import httpx
 from rich.console import Console
 
 from .console_icons import get_icons
 from .models import Config, ContentItem, SOURCE_SPECS
-from .corpus.sections import marker_sections_to_model
 from .corpus.trust import thresholds_from
 from .storage.manager import StorageManager
 from .services.email import EmailManager
@@ -27,92 +25,18 @@ from .ai.enricher import ContentEnricher, EnrichmentBatchResult
 from .ai.tokens import get_usage_snapshot
 from .processing import ProfileRegistry
 from .processing.tools import ToolRegistry
+from .orchestrator_filtering import (
+    BalancedDigestResult,
+    FilteringPipelineResult,
+    apply_balanced_digest as _apply_balanced_digest,
+    item_score as _item_score,
+    merge_cross_source_duplicates as _merge_cross_source_duplicates,
+    passes_profile_filter as _passes_profile_filter,
+)
 
 
 # Sentinel: distinguishes "AI client not yet built" from "built, but None".
 _AI_UNSET = object()
-
-
-_TRACKING_QUERY_PARAMETERS = {
-    "_ga",
-    "dclid",
-    "fbclid",
-    "gclid",
-    "igshid",
-    "li_fat_id",
-    "mc_cid",
-    "mc_eid",
-    "msclkid",
-    "ttclid",
-    "twclid",
-    "vero_id",
-}
-
-
-def _deduplication_url_key(url: str) -> tuple[str, str, str, str, Optional[int], str, str]:
-    """Return a conservative URL identity key for cross-source deduplication."""
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
-    if (scheme, port) in {("http", 80), ("https", 443)}:
-        port = None
-
-    path = parsed.path.rstrip("/") or "/"
-    query_parts = []
-    for part in parsed.query.split("&") if parsed.query else []:
-        name = unquote_plus(part.partition("=")[0]).lower()
-        if name.startswith("utm_") or name in _TRACKING_QUERY_PARAMETERS:
-            continue
-        query_parts.append(part)
-
-    return (
-        scheme,
-        parsed.username or "",
-        parsed.password or "",
-        host,
-        port,
-        path,
-        "&".join(query_parts),
-    )
-
-
-def _deduplication_item_key(item: ContentItem) -> tuple:
-    """Identity key for cross-source deduplication.
-
-    URL locators go through the existing seven-field normalisation so that
-    tracking parameters and default ports keep collapsing as before. A
-    non-URL locator (an app-only id, a note id) has no host or query to
-    normalise, so it is compared verbatim under a distinct tag — a shape
-    that can never collide with a URL key.
-    """
-    locator = item.locator or (str(item.url) if item.url else "")
-    if "://" in locator:
-        return _deduplication_url_key(locator)
-    return ("locator", locator)
-
-
-@dataclass
-class BalancedDigestResult:
-    """Items and selection statistics from balanced digest filtering."""
-
-    items: List[ContentItem]
-    enabled: bool = False
-    group_counts: Dict[str, int] = field(default_factory=dict)
-    group_limits: Dict[str, Optional[int]] = field(default_factory=dict)
-    duplicate_categories: List[str] = field(default_factory=list)
-
-
-@dataclass
-class FilteringPipelineResult:
-    """Items and statistics from score, topic, and digest filtering."""
-
-    items: List[ContentItem]
-    threshold_count: int
-    topic_dedup_count: int
-    topic_dedup_removed: int
-    balanced_digest: BalancedDigestResult
-    eligible_count: Optional[int] = None
 
 
 @dataclass
@@ -837,73 +761,8 @@ class Orchestrator:
         return item.author or "unknown"
 
     def merge_cross_source_duplicates(self, items: List[ContentItem]) -> List[ContentItem]:
-        """Merge items that point to the same URL from different sources.
-
-        This is a stable stage helper for integrations such as MCP.
-
-        Keeps the item with the richest content and combines metadata.
-
-        Args:
-            items: Items to deduplicate
-
-        Returns:
-            List[ContentItem]: Deduplicated items
-        """
-        # Group by normalized URL
-        url_groups: Dict[tuple[object, ...], List[ContentItem]] = {}
-        for item in items:
-            if isinstance(item.profile, list):
-                requested_profile: object = tuple(
-                    profile_id.strip() for profile_id in item.profile
-                )
-            else:
-                requested_profile = (item.profile or "auto").strip() or "auto"
-            key = (*_deduplication_item_key(item), requested_profile)
-            url_groups.setdefault(key, []).append(item)
-
-        merged = []
-        for group in url_groups.values():
-            group_copies = [item.model_copy(deep=True) for item in group]
-            if len(group) == 1:
-                merged.append(group_copies[0])
-                continue
-
-            # Pick the item with the richest content as primary
-            primary = max(group_copies, key=lambda x: len(x.content or ""))
-
-            # Merge metadata and source info from other items
-            all_sources = []
-            for item in group_copies:
-                if item.source_type.value not in all_sources:
-                    all_sources.append(item.source_type.value)
-                # Merge metadata (engagement, discussion, etc.)
-                for mk, mv in item.metadata.items():
-                    if mk not in primary.metadata or not primary.metadata[mk]:
-                        primary.metadata[mk] = mv
-
-                # Append the other source's material. When either side carries
-                # typed sections, merge those and let `content` be re-derived:
-                # concatenating strings would desync the two, and the
-                # concatenated tail would land in `claimable` untiered.
-                if item is not primary and item.content:
-                    if primary.sections or item.sections:
-                        if not primary.sections:
-                            primary.sections.extend(
-                                marker_sections_to_model(primary.content)
-                            )
-                        primary.sections.extend(
-                            list(item.sections) or marker_sections_to_model(item.content)
-                        )
-                        primary.rebuild_content()
-                    elif primary.content and item.content not in primary.content:
-                        primary.content = (primary.content or "") + (
-                            f"\n\n--- From {item.source_type.value} ---\n" + item.content
-                        )
-
-            primary.metadata["merged_sources"] = all_sources
-            merged.append(primary)
-
-        return merged
+        """Merge items that point to the same URL from different sources."""
+        return _merge_cross_source_duplicates(items)
 
     async def merge_topic_duplicates(
         self,
@@ -1001,14 +860,7 @@ class Orchestrator:
         for item in items:
             if self.passes_profile_filter(item, threshold):
                 threshold_items.append(item)
-        threshold_items.sort(
-            key=lambda item: (
-                item.processing.analysis.score
-                if item.processing and item.processing.analysis and item.processing.analysis.score is not None
-                else -1
-            ),
-            reverse=True,
-        )
+        threshold_items.sort(key=_item_score, reverse=True)
 
         if log:
             self.console.print(
@@ -1035,16 +887,7 @@ class Orchestrator:
                     )
                 else:
                     deduped_items.extend(profile_items)
-            deduped_items.sort(
-                key=lambda item: (
-                    item.processing.analysis.score
-                    if item.processing
-                    and item.processing.analysis
-                    and item.processing.analysis.score is not None
-                    else -1
-                ),
-                reverse=True,
-            )
+            deduped_items.sort(key=_item_score, reverse=True)
         topic_dedup_removed = len(threshold_items) - len(deduped_items)
 
         if log and topic_dedup_removed:
@@ -1091,16 +934,7 @@ class Orchestrator:
             for item in candidates
             if self.passes_profile_filter(item, threshold)
         ]
-        eligible.sort(
-            key=lambda item: (
-                item.processing.analysis.score
-                if item.processing
-                and item.processing.analysis
-                and item.processing.analysis.score is not None
-                else -1
-            ),
-            reverse=True,
-        )
+        eligible.sort(key=_item_score, reverse=True)
         balanced = self.apply_balanced_digest(eligible, log=log)
         return FilteringPipelineResult(
             items=balanced.items,
@@ -1116,17 +950,7 @@ class Orchestrator:
         item: ContentItem,
         threshold: Optional[float] = None,
     ) -> bool:
-        if not item.processing or not item.processing.analysis:
-            return False
-        profile_id = item.processing.classification.profile
-        settings = self.config.processing.profile_settings.get(profile_id)
-        effective_threshold = threshold
-        if effective_threshold is None and settings is not None:
-            effective_threshold = settings.threshold
-        if effective_threshold is None:
-            return True
-        score = item.processing.analysis.score
-        return score is not None and score >= effective_threshold
+        return _passes_profile_filter(self.config, item, threshold)
 
     def apply_balanced_digest(
         self,
@@ -1134,114 +958,13 @@ class Orchestrator:
         *,
         log: bool = True,
     ) -> BalancedDigestResult:
-        """Apply configured category quotas and the final item cap.
-
-        Categories are read from ``item.metadata["category"]``. If a category
-        appears in more than one configured group, the first group in config
-        order wins.
-        """
-        digest = self.config.digest
-        groups = digest.category_groups
-        max_items = digest.max_items
-
-        if not groups and max_items is None:
-            return BalancedDigestResult(items=items)
-
-        sorted_items = sorted(
+        """Apply configured category quotas and the final item cap."""
+        return _apply_balanced_digest(
+            self.config,
             items,
-            key=lambda item: (
-                item.processing.analysis.score
-                if item.processing and item.processing.analysis and item.processing.analysis.score is not None
-                else -1
-            ),
-            reverse=True,
-        )
-
-        category_to_group: Dict[str, str] = {}
-        duplicate_categories: List[str] = []
-        for group_key, group in groups.items():
-            for category in group.categories:
-                if category in category_to_group:
-                    if category_to_group[category] != group_key:
-                        duplicate_categories.append(category)
-                    continue
-                category_to_group[category] = group_key
-
-        if log:
-            for category in sorted(set(duplicate_categories)):
-                first_group = category_to_group[category]
-                self.console.print(
-                    f"[yellow]Warning: category '{category}' is configured in multiple "
-                    f"groups; using '{first_group}'.[/yellow]"
-                )
-
-        selected: List[tuple[ContentItem, str]] = []
-        group_counts: Dict[str, int] = defaultdict(int)
-        default_group = digest.default_group
-
-        for item in sorted_items:
-            category = item.metadata.get("category")
-            group_key = (
-                category_to_group.get(category, default_group)
-                if isinstance(category, str)
-                else default_group
-            )
-
-            if group_key in groups:
-                limit = groups[group_key].limit
-            else:
-                limit = digest.default_group_limit
-
-            if limit is not None and group_counts[group_key] >= limit:
-                continue
-
-            selected.append((item, group_key))
-            group_counts[group_key] += 1
-
-        if max_items is not None:
-            selected = selected[:max_items]
-
-        final_counts: Dict[str, int] = defaultdict(int)
-        for _, group_key in selected:
-            final_counts[group_key] += 1
-
-        group_limits: Dict[str, Optional[int]] = {
-            group_key: group.limit for group_key, group in groups.items()
-        }
-        group_limits.setdefault(default_group, digest.default_group_limit)
-
-        if log:
-            self.console.print(
-                f"{self.icons['balance']} Balanced digest selected "
-                f"{len(selected)}/{len(items)} items"
-            )
-            for group_key, group in groups.items():
-                label = group.name or group_key
-                self.console.print(
-                    f"      {self.icons['detail']} {label}: "
-                    f"{final_counts.get(group_key, 0)}/{group.limit}"
-                )
-            if (
-                final_counts.get(default_group, 0)
-                or digest.default_group_limit is not None
-            ):
-                limit_label = (
-                    str(digest.default_group_limit)
-                    if digest.default_group_limit is not None
-                    else "unlimited"
-                )
-                self.console.print(
-                    f"      {self.icons['detail']} {default_group}: "
-                    f"{final_counts.get(default_group, 0)}/{limit_label}"
-                )
-            self.console.print("")
-
-        return BalancedDigestResult(
-            items=[item for item, _ in selected],
-            enabled=True,
-            group_counts=dict(final_counts),
-            group_limits=group_limits,
-            duplicate_categories=sorted(set(duplicate_categories)),
+            console=getattr(self, "console", None),
+            icons=getattr(self, "icons", None),
+            log=log,
         )
 
     async def _expand_twitter_discussion(self, items: List[ContentItem]) -> None:

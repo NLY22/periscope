@@ -20,8 +20,8 @@ def local_lookup(topic: str, limit: int) -> tuple[list[dict], int]:
         return [], 0
     db = corpus_search.connect()
     terms = corpus_search.terms_of(topic)
-    match, _ = corpus_search.build_match(
-        [t for t in terms if len(t) >= corpus_search.MIN_GRAM])
+    long_terms = [t for t in terms if len(t) >= corpus_search.MIN_GRAM]
+    match, _ = corpus_search.build_match(long_terms)
     total = 0
     if match:
         try:
@@ -31,6 +31,23 @@ def local_lookup(topic: str, limit: int) -> tuple[list[dict], int]:
         except Exception:  # noqa: BLE001
             total = 0
     rows, _ = corpus_search.search(db, topic, limit)
+    # `search()` also matches terms shorter than `MIN_GRAM` through LIKE, because
+    # the trigram tokenizer cannot index them (芯片, 定价, V4). Those hits have no
+    # FTS match expression, so the count above stays 0 while rows come back --
+    # the summary then read "共 1 条 … 本地 0 条" on a corpus that had the row.
+    # With no long-term match there is no cheaper honest number than the rows
+    # themselves, so report that floor rather than a wrong zero.
+    if not match:
+        total = len(rows)
+    elif not total and rows:
+        # `search()` falls back to substring windows when the whole CJK run is
+        # absent from the corpus ("考研报名时间" matches nothing verbatim while
+        # "考研" matches 8). That fallback is inside `search`, so the FTS COUNT
+        # above knows nothing about it and reports 0 rows that plainly exist --
+        # the same "共 N 条 … 本地 0 条" contradiction fixed once already for the
+        # short-term path. With a zero count but rows in hand, the rows are the
+        # honest floor.
+        total = len(rows)
     # The ranking reads a 400-char snippet on purpose (it runs over hundreds of
     # candidates). The rows that survive are the ones the reader actually sees,
     # so their real body is fetched here - otherwise a 22,680-character stored

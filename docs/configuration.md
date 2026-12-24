@@ -68,6 +68,44 @@ Supported styles:
 This setting affects terminal output only. Icons embedded in generated Markdown
 and webhook message content are unchanged.
 
+## Article Extractors
+
+When a source carries only a summary (an RSS description, a search snippet), the
+pipeline can fetch the article page and extract its body. `extractors` maps a
+name to a configuration, and a source opts in by naming one:
+
+```json
+{
+  "extractors": {
+    "trafilatura": { "type": "trafilatura", "favor_recall": true }
+  },
+  "sources": {
+    "rss": [
+      {
+        "name": "vLLM Blog",
+        "url": "https://vllm.ai/blog/rss.xml",
+        "content_extractor": "trafilatura"
+      }
+    ]
+  }
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `type` | `trafilatura` | The only value today. |
+| `favor_precision` | `false` | Prefer precision over recall when the page has several candidate blocks. |
+| `favor_recall` | `false` | Prefer recall; keeps more text but may include navigation and boilerplate. |
+
+`extractors` may be omitted entirely. The `trafilatura` entry is preloaded with
+both flags `false`, so a source that names it in `content_extractor` works
+without any `extractors` block — that is why `data/config.example.json` does not
+carry one. Add the block only to change those two flags.
+
+A source with no `content_extractor` keeps its summary; it is never extracted.
+Extraction also runs through the same URL safety check as every other fetch, so
+a private or non-public address is refused rather than fetched.
+
 ## Processing Profiles
 
 Profiles define how to evaluate and present content; the runtime configuration
@@ -818,8 +856,19 @@ guide mentioned.
 | Variable | Read by | Effect |
 |---|---|---|
 | `PERISCOPE_PATH` | `src/mcp/pipeline_adapter.py` | Where the repository lives, used to locate the config and corpus when `periscope_path` is not passed to the tool. The MCP error `Periscope repository was not found. Pass periscope_path or set PERISCOPE_PATH.` refers to this. |
+| `PERISCOPE_DATA_DIR` | `periscope/runtime/paths.py` | Where the corpus and topic run records live. The single switch for moving the database off the checkout; unset, it stays inside the scratch directory. `periscope-topic`, `periscope` and the maintenance modules all honour it. |
+| `PERISCOPE_COOKIE_DIR` | `periscope/runtime/paths.py` | Where platform session cookies are written. Worth setting on a read-only mount or a shared checkout: a real account's session does not belong in the repository. |
+| `PERISCOPE_BROWSER_PROFILE_DIR` | `periscope/runtime/paths.py` | Persistent Chromium profiles for the platforms that need a signed-in session (小红书 / 知乎 / 贴吧). Same class of secret as the cookies above, only larger. |
+| `PERISCOPE_COLLECT_DIR` | `periscope/runtime/paths.py` | Where raw collection output goes, defaulting to `<scratch>/collect`. `periscope.operations.ingest` reads it first and still tolerates the historical root-level files. |
+| `PERISCOPE_REPORT_DIR` | `periscope/runtime/paths.py` | Where probe logs and diagnostic reports are written, defaulting to `<scratch>/reports`. |
 | `PERISCOPE_MCP_SECRETS_PATH` | `src/mcp/pipeline_adapter.py` | Explicit path to the MCP secrets file. If it is set but the file is missing, the server fails with `PS_SECRETS_NOT_FOUND` rather than silently falling back. |
 | `PERISCOPE_SCRATCH_DIR` | `src/_scratch.py` | Where the evaluation harnesses and the test suite put throwaway files. Unset by default, in which case the repository-local `.periscope-scratch/` is used and the system temp folder is only a last resort. See [Scratch directories](#scratch-directories). |
+
+The MCP server is the one entry point that resolves its corpus from the config file
+next to `periscope_path` (`<periscope>/data/config.json` by default) rather than from
+`PERISCOPE_DATA_DIR`. To point it at another corpus, pass `periscope_path`/`config_path`
+to the tool or set `PERISCOPE_PATH`; setting `PERISCOPE_DATA_DIR` alone will not move
+what `ps_corpus_stats` reads.
 
 ## Scratch directories
 

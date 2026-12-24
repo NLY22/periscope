@@ -202,6 +202,30 @@ def test_fingerprint_column_stays_signed_int64(corpus: Corpus) -> None:
     assert -2**63 <= stored <= 2**63 - 1
 
 
+def test_add_items_leaves_cluster_id_null_until_a_recompute_runs(corpus: Corpus) -> None:
+    """Only `recompute_clusters` writes `cluster_id`; `add_items` never does.
+
+    A comment in `periscope/operations/ingest.py` claimed the opposite ("新行自己
+   会被 add_items 分配初始 cluster_id"), which is why the incremental path skips
+    clustering. Measured on a live run: 830 freshly ingested rows, all NULL. The
+    consequence is that between ingests every unclustered row counts as its own
+    "independent source" in agreement tallies, so the claim in that comment
+    mattered. Pinning the real behaviour stops it from being restated as true.
+    """
+    corpus.add_items([make_item("c1"), make_item("c2", content="Totally different text.")])
+
+    clusters = corpus._conn.execute(
+        "SELECT COUNT(*) FROM items WHERE cluster_id IS NULL"
+    ).fetchone()[0]
+    assert clusters == 2, "add_items started assigning cluster ids; update the ingest comment"
+
+    corpus.recompute_clusters(max_distance=6)
+    remaining = corpus._conn.execute(
+        "SELECT COUNT(*) FROM items WHERE cluster_id IS NULL"
+    ).fetchone()[0]
+    assert remaining == 0, "a recompute must group every row it looks at"
+
+
 def test_corpus_reopens_idempotent(scratch_path) -> None:
     path = scratch_path / "c.db"
     c1 = Corpus(path)

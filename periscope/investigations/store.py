@@ -108,7 +108,26 @@ class InvestigationStore:
             return None
         rounds = self.conn.execute("SELECT id FROM investigation_rounds WHERE investigation_id=? ORDER BY created_at, rowid LIMIT 100",
                                    (investigation_id,)).fetchall()
-        return {"investigation": dict(row), "rounds": [self.get_round(item["id"]) for item in rounds]}
+        # Each round carries what it actually collected. `get_round()` returns the
+        # round row only, and the panel loads history exclusively through this
+        # method, so reopening a finished investigation showed an empty timeline
+        # even though 212 events and their evidence were on disk. The references
+        # are the pointers the panel needs to fetch each snapshot from
+        # `/api/evidence/{object_id}?version=…`; without them it has nothing to ask
+        # for. Events are summarised by count: the live endpoint pages them, and
+        # embedding every event of a 400-event round would make this payload grow
+        # with collection size.
+        payload = []
+        for item in rounds:
+            record = self.get_round(item["id"])
+            if record is None:
+                continue
+            record["references"] = self.references(item["id"])
+            record["event_count"] = self.conn.execute(
+                "SELECT COUNT(*) FROM investigation_events WHERE round_id=?", (item["id"],)
+            ).fetchone()[0]
+            payload.append(record)
+        return {"investigation": dict(row), "rounds": payload}
 
     def start_round(self, investigation_id: str, message: str, request_key: str, options: dict | None = None) -> str:
         if not message.strip() or not request_key.strip():

@@ -391,7 +391,24 @@ async def stream_crawl(topic, options, *, reply_limit: int = 60):
                 if any(report.get("status") in {"failed", "blocked", "too_large", "unsupported", "needs_ocr",
                                                   "over_budget", "page_limit", "partial"}
                        for report in value.get("reports", [])):
-                    raise CollectionIncomplete("crawl incomplete")
+                    # Name what actually stopped the crawl. The engine already
+                    # records a per-URL status and error ("blocked" plus
+                    # "Destination resolves to a non-public address: 127.0.0.1"),
+                    # and collapsing all of it into "crawl incomplete" left the
+                    # round reporting `partial, events=0` with nothing a reader
+                    # could act on -- the same failure mode as an error code that
+                    # says "internal" for a configuration problem.
+                    reasons = [
+                        "%s:%s" % (report.get("status"), (report.get("error") or "")[:80])
+                        for report in value.get("reports", [])
+                        if report.get("status") in {"failed", "blocked", "too_large",
+                                                    "unsupported", "needs_ocr",
+                                                    "over_budget", "page_limit", "partial"}
+                    ]
+                    raise CollectionIncomplete(
+                        "crawl incomplete: " + ",".join(reasons[:4]) if reasons
+                        else "crawl incomplete"
+                    )
                 return
             try:
                 yield [value]

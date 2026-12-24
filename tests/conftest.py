@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import shutil
 import sys
 import uuid
@@ -68,7 +69,54 @@ def scratch_path():
     try:
         yield path
     finally:
+        _remove_scratch(path)
+
+
+def _remove_scratch(path: Path) -> None:
+    """Best-effort delete of a test's scratch directory.
+
+    Deliberately single-shot. A retry here cannot work: pytest tears a fixture
+    down before the fixtures that depend on it, so when this runs the `corpus`
+    fixture still holds an open SQLite handle, and on Windows that handle pins
+    every file in the directory no matter how long this waits.
+
+    The sweep that actually reclaims the space is `pytest_sessionfinish`, after
+    every fixture value has been released.
+    """
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    """Reclaim scratch directories that survived their fixture's teardown.
+
+    Why this exists at all: `scratch_path` deletes on the way out, but a fixture
+    that opened a corpus is still alive at that moment (teardown runs innermost
+    first), so the directory could not be removed and `ignore_errors=True`
+    swallowed the failure. The result was 13,000 directories and 1.7 GB with
+    nothing in the output to say so. By here every fixture value is gone and one
+    `gc.collect()` releases the handles.
+    """
+    try:
+        root = scratch_root()
+    except Exception:
+        return
+    gc.collect()
+    # ponytail: sweeps every `test-*` under the shared scratch root, so a second
+    # pytest run started in the same checkout could lose its live fixture dirs.
+    # Per-run prefixes (`test-<sessionid>-`) if anyone ever runs two suites at once.
+    stranded = 0
+    for path in root.glob("test-*"):
+        if not path.is_dir():
+            continue
         shutil.rmtree(path, ignore_errors=True)
+        if path.exists():
+            stranded += 1
+    if stranded:
+        print(
+            f"\n[scratch] {stranded} test-* directories could not be removed"
+            f" under {root}",
+            file=sys.stderr,
+        )
 
 
 @pytest.fixture

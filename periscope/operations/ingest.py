@@ -509,7 +509,17 @@ def merge_fulltext_only() -> int:
 
 def main() -> int:
     if "--help" in sys.argv or "-h" in sys.argv:
-        parser = argparse.ArgumentParser(description="将采集分片显式导入证据语料库")
+        parser = argparse.ArgumentParser(
+            description="将采集分片显式导入证据语料库",
+            epilog=(
+                "不带 --only 时是全量导入：会读取 collect/、shards/ 以及仓库根目录下"
+                "所有已知分片，而不是只看本次会话新抓的那一份。"
+                "在积累了大量历史采集的检出目录里，这可能一次导入十几万行并重算全部聚类"
+                "（实测一次 19 万行 / 约 2 分钟）。"
+                "只想入库刚跑出来的那一份，用 --only <分片>（话题检索会直接打印这条命令），"
+                "先看范围用 --dry-run。"
+            ),
+        )
         parser.add_argument("--only", metavar="FILE", help="只导入指定分片")
         parser.add_argument("--fulltext-only", action="store_true", help="只合并已有正文缓存")
         parser.add_argument("--dry-run", action="store_true", help="预览待导入内容")
@@ -772,13 +782,15 @@ def main() -> int:
     # ungrouped forever, so near-duplicates would never collapse and every
     # downstream "how many sources agree" count would read high. `None` groups
     # the whole table, and the banded LSH path keeps that affordable at this size.
-    # 增量模式（--only）跳过错全量聚类：新行自己会被 `add_items` 分配
-    # 初始 cluster_id，而全量重算只是为了把跨批次的近重复合并起来。
-    # 代价是本次新增的行可能与既有行构成重复而未被合并 —— 下一次全量运行
-    # 会修好。对于一个「随手问个话题」的路径，秒级响应比完美聚类重要。
+    # 增量模式（--only）跳过全量聚类，代价是这次新增的行 `cluster_id` 保持
+    # NULL：只有 `recompute_clusters` 会写这一列，`add_items` 不会。
+    # （早先这里的注释说 add_items 会分配初始 cluster_id，实测 830 行全为
+    #  NULL，注释与实现相反。）因此增量之后，「多少家独立来源支持」这类计数
+    #  会把尚未聚簇的行各自算一份；下一次不带 --only 的运行会修好。
+    #  对一个「随手问个话题」的路径，秒级响应比即时聚簇更重要。
     if only:
         clusters = 0
-        print("  (incremental: skipped cluster recompute)")
+        print("  (incremental: cluster_id left NULL; a full run groups them)")
     else:
         clusters = corpus.recompute_clusters(lookback_rows=None)
     corpus.finish_run(run_id, items_new=new, items_total_seen=total_offered)
@@ -799,9 +811,19 @@ def main() -> int:
         for reason, n in skipped.most_common(6):
             print("  skipped %-38s %d" % (reason, n))
 
-    dupes = total_offered - new
+    # This number used to be printed as "duplicate rate", which it is not: it is
+    # the share of offered rows that did not become new items, i.e. *identical*
+    # rows already in the corpus. Measured: five copies of one article (same
+    # title, same body, five publishers, five URLs) report 0.0%, because every
+    # copy has a distinct id and URL. Modular duplication lives in the cluster
+    # count, not here, so the label now says what it measures.
+    unchanged = total_offered - new
     if total_offered:
-        print("  duplicate rate: %.1f%%" % (100.0 * dupes / total_offered))
+        print(
+            "  already stored: %.1f%%  (%d of %d rows were exact repeats; "
+            "syndicated copies are counted by `clusters`, not here)"
+            % (100.0 * unchanged / total_offered, unchanged, total_offered)
+        )
     print()
     print("  corpus: %s" % CORPUS)
     return 0

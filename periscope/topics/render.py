@@ -38,9 +38,27 @@ def render(topic: str, rows: list[dict], info: dict) -> str:
     reports = info.get("source_reports") or []
     if reports:
         active = [report for report in reports if report["status"] != "skipped"]
-        L.append("  来源：%d 个纳入计划，%d 个返回资料，%d 个未赶上预算"
-                 % (len(active), sum(report.get("rows", 0) > 0 for report in active),
-                    sum(report["status"] == "over_budget" for report in active)))
+        returned = sum(report.get("rows", 0) > 0 for report in active)
+        over = sum(report["status"] == "over_budget" for report in active)
+        # The line printed only these three numbers, so a run reporting
+        # "109 个纳入计划 / 11 个返回资料 / 33 个未赶上预算" left 65 sources
+        # unaccounted for, and a reader could not tell whether they were broken
+        # or merely empty. Every status is named now, because a source that is
+        # `empty` is a different fact from one that `failed`.
+        quiet = [
+            report["key"] for report in active
+            if not report.get("rows") and report["status"] in ("failed", "timeout", "partial")
+        ]
+        empty = sum(
+            not report.get("rows") and report["status"] == "empty" for report in active
+        )
+        L.append(
+            "  来源：%d 个纳入计划，%d 个返回资料，%d 个结果为空，%d 个失败/超时，%d 个未赶上预算"
+            % (len(active), returned, empty, len(quiet), over)
+        )
+        if quiet:
+            L.append("    失败/超时的源：%s%s"
+                     % (", ".join(quiet[:8]), "…" if len(quiet) > 8 else ""))
     if info.get("notes"):
         for n in info["notes"]:
             L.append("  注意: %s" % n)

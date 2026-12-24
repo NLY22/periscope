@@ -18,16 +18,9 @@ from ..ai.embeddings import EmbeddingError
 from ..ai.expand import expand_query
 from .semantic import EmbeddingIndex, rrf_merge
 from .store import Corpus
+from .terms import discriminating_terms
 
 logger = logging.getLogger(__name__)
-
-
-def _discriminating_terms(text: str, max_terms: int, corpus: Corpus) -> List[str]:
-    """Deferred import: the claim module owns term scoring, and importing it
-    at module scope would make `corpus` depend on `analysis`."""
-    from ..analysis.claims import discriminating_terms
-
-    return discriminating_terms(text, max_terms=max_terms, corpus=corpus)
 
 
 class HybridRetriever:
@@ -103,7 +96,7 @@ class HybridRetriever:
         nothing. `source_types` restricts the search to families it has not
         tried yet.
         """
-        terms = _discriminating_terms(
+        terms = discriminating_terms(
             query, max_terms=term_budget, corpus=self.corpus
         ) or [query]
 

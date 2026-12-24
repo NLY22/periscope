@@ -14,6 +14,7 @@ from .console_icons import get_icons
 from .logging_config import configure_logging
 from .storage.manager import ConfigError, StorageManager
 from .orchestrator import Orchestrator
+from .ai.analyzer import AnalysisUnavailable
 
 
 console = Console(stderr=True)
@@ -117,6 +118,21 @@ def main():
         # same sentence twice, so this branch adds only what its own scope
         # knows: which files to edit, and that the run was not wasted.
         message = str(e)
+        if isinstance(e, AnalysisUnavailable):
+            # The batch-level version of the same story: collection worked, the
+            # model did not. Printing a traceback here buries the one line that
+            # matters, and the collected items are already on disk.
+            hints = []
+            if config.corpus.enabled:
+                hints.append(
+                    f"本轮已采集并入库的条目不会丢（看 {Path(storage.data_dir) / config.corpus.path}）"
+                )
+            hints.append(
+                "AI 调用全部失败，通常是 key 无效、余额不足或模型名不对；"
+                f"检查 {storage.config_path} 里的 ai.provider / ai.model / ai.api_key_env"
+            )
+            console.print(f"[yellow]{icons['warning']} {'；'.join(hints)}。[/yellow]\n")
+            sys.exit(1)
         if "api_key" in message or "API key" in message:
             # Only what this scope knows: which files to edit, and whether the
             # run's collection work is already safely stored. Paths come from

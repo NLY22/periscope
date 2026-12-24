@@ -62,9 +62,26 @@ def _key_file_candidates(env_name: str) -> list:
     return out
 
 
+# Placeholder shapes `.env.example` ships with. A copied `.env` therefore looks
+# "fully configured" to anything that only checks truthiness, and the first real
+# request answers 401 - which reads as "your key is wrong" when the truth is
+# "you never set one". Measured: all ten keys in a fresh `cp .env.example .env`
+# are non-empty (`xxx`, `sk-xxx`, `sk-ant-xxx`, `re_xxx`, `apihub_xxx`, ...).
+_PLACEHOLDER_SUFFIXES = ("xxx", "your_api_key", "your-key", "changeme", "placeholder")
+_PLACEHOLDER_EXACT = {"", "none", "null", "todo"}
+
+
+def _is_placeholder(value: str) -> bool:
+    """Is this value a template, not a credential?"""
+    text = (value or "").strip().lower()
+    if text in _PLACEHOLDER_EXACT:
+        return True
+    return any(text.endswith(suffix) for suffix in _PLACEHOLDER_SUFFIXES)
+
+
 def _resolve_api_key(config: AIConfig, *, fallback: Optional[str] = None) -> str:
     api_key = os.getenv(config.api_key_env)
-    if api_key:
+    if api_key and not _is_placeholder(api_key):
         return api_key
     # File fallback, so a key survives a shell restart. A file that exists but
     # is empty is treated as absent rather than as an empty key, which would
@@ -222,10 +239,18 @@ class OpenAIClient(AIClient):
         ),
     }
 
-    # Providers that don't support response_format
-    # agnes: free-tier hub, capabilities unpinned; JSON contract is enforced
-    # by the prompting layer (schema + one repair retry) instead.
-    _NO_RESPONSE_FORMAT = {"minimax", "agnes"}
+    # Providers that don't support response_format, or that accept it only under
+    # a condition the caller cannot promise.
+    #
+    # agnes: free-tier hub, capabilities unpinned; the JSON contract is enforced
+    #   by the prompting layer (schema + one repair retry) instead.
+    # deepseek: accepts `{"type": "json_object"}` only when the *prompt* contains
+    #   the word "json" — otherwise it answers 400 "Prompt must contain the word
+    #   'json' in some form". Measured against the live API: every call whose
+    #   prompt did not happen to mention JSON failed, including plain prose calls
+    #   from the investigation answerer. Enforcing the contract in the prompt is
+    #   what the other two already do.
+    _NO_RESPONSE_FORMAT = {"minimax", "agnes", "deepseek"}
 
     # Providers that need temperature clamped to (0, 1]
     _TEMP_CLAMP = {"minimax"}

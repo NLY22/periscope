@@ -91,3 +91,38 @@ def test_legacy_product_dependency_would_be_rejected(scratch_path, monkeypatch):
     forbidden.write_text("from src.orchestrator import Orchestrator\n", encoding="utf-8")
     monkeypatch.setitem(_offenders.__globals__, "_b_runtime_files", lambda: [forbidden])
     assert any("src.orchestrator" in entry for entry in _offenders(KERNEL))
+
+
+def test_src_kernel_and_core_do_not_import_periscope():
+    """Keep dependency direction a DAG: only entry adapters reach into periscope.
+
+    `src.ask` joined this list with the `periscope-ask` command. It is an entry
+    adapter in the same sense as web and mcp: it wires the collection layer to
+    the product's AI client and config, and contains no kernel logic of its own.
+    The reverse direction stays forbidden — `periscope/` may not import `src/`,
+    which is what `test_core_and_topic_do_not_import_a_at_all` checks.
+    """
+    allowed_src_adapters = ("src.web.", "src.mcp.", "src._file_utils", "src.ask")
+    offenders = []
+    for path in sorted((ROOT / "src").rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        mod = rel[:-3].replace("/", ".")
+        if mod.startswith(allowed_src_adapters):
+            continue
+        for line, module in _imports(path):
+            if module == "periscope" or module.startswith("periscope."):
+                offenders.append(f"{rel}:{line} imports {module}")
+    assert not offenders, "src core/kernel imported periscope:\n" + "\n".join(offenders)
+
+
+def test_corpus_community_migration_matches_periscope_families():
+    """Ensure Corpus legacy migration stays aligned with periscope's family maps."""
+    from periscope.collection.families import SOURCE_KEY_TO_SOURCE
+    from periscope.search.identity import COMMUNITY_SOURCE_KEYS
+    from src.corpus.store import _COMMUNITY_MIGRATION_SOURCES
+
+    expected = {
+        domain: SOURCE_KEY_TO_SOURCE[key]
+        for domain, key in COMMUNITY_SOURCE_KEYS.items()
+    }
+    assert _COMMUNITY_MIGRATION_SOURCES == expected

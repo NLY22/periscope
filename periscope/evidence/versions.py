@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
-import sqlite3
 from uuid import uuid4
 
 from periscope.search.identity import canonical_url
+from src.corpus.store import backup_sqlite_db
+
+logger = logging.getLogger(__name__)
 
 
 def _json(value) -> str:
@@ -20,13 +23,8 @@ def _id(prefix: str, value: str) -> str:
 
 
 def backup_corpus(corpus) -> None:
-    folder = Path(corpus.path).resolve().parent / "backups"
-    folder.mkdir(parents=True, exist_ok=True)
-    backup = sqlite3.connect(str(folder / ("before-evidence-" + uuid4().hex + ".db")))
-    try:
-        corpus._conn.backup(backup)
-    finally:
-        backup.close()
+    """Create a sibling backup snapshot of the corpus SQLite database."""
+    backup_sqlite_db(corpus.path, corpus._conn)
 
 
 class EvidenceVersions:
@@ -217,7 +215,22 @@ class EvidenceVersions:
     def get_version(self, object_id: str, version_id: str) -> dict | None:
         row = self.conn.execute("SELECT snapshot_json FROM evidence_versions WHERE object_id=? AND id=?",
                                 (object_id, version_id)).fetchone()
-        return json.loads(row[0]) if row else None
+        if row is None:
+            return None
+        # A snapshot that will not parse is a missing version, not an outage.
+        # `json.loads` raising here turned one corrupt row into a 500 from
+        # `/api/evidence/{id}` -- and the panel asks for every reference of a
+        # round, so a single bad row blanked the whole evidence list. The caller
+        # already handles `None` (as 404), which is the honest answer: this
+        # version cannot be shown.
+        try:
+            return json.loads(row[0])
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "evidence snapshot is not valid JSON; treating version %s of %s as unavailable",
+                version_id, object_id,
+            )
+            return None
 
     def observations(self, object_id: str, version_id: str | None = None, limit: int = 50) -> list[dict]:
         condition = " AND version_id=?" if version_id is not None else ""

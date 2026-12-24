@@ -390,6 +390,12 @@ async function showSession(id,scrollAsk){
   renderDraft(r.draft);
   renderRequests(r.pending_requests||[]);
   if(scrollAsk){ $('#ask').focus(); }
+  }catch(e){
+    /* Every other network entry point reports through `toast`; this one used to
+       let the rejection escape. A stale bookmark or a deleted session therefore
+       did nothing at all: the pane kept showing whatever was there before, with
+       no hint that the load failed. */
+    if(ticket===sessionRequest){ toast(e.message||'调查记录读取失败') }
   }finally{
     if(ticket===sessionRequest){sessionLoading=false;updateResearchControls()}
   }

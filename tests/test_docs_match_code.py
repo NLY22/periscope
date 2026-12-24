@@ -61,7 +61,19 @@ def _rendered(default) -> str:
 
 
 def _server_tools() -> set:
-    return set(re.findall(r"^(?:async )?def (ps_\w+)", SERVER.read_text(encoding="utf-8"), re.M))
+    """The tool names the server actually registers, read at runtime.
+
+    Used to be `re.findall(r"def (ps_\\w+)", server.py)`, which counts function
+    *definitions* and calls them the registered set. That is right only while
+    every decorated function lives in `server.py` and is named `ps_*`; move a
+    tool into a helper module, or register one without that prefix, and the
+    guard silently starts comparing the README to the wrong number.
+    """
+    import asyncio
+
+    from src.mcp.server import mcp
+
+    return {tool.name for tool in asyncio.run(mcp.list_tools())}
 
 
 # ---------------------------------------------------------------- config blocks
@@ -94,6 +106,45 @@ def test_config_example_covers_the_evidence_blocks() -> None:
         assert block in example, f"data/config.example.json has no `{block}` block"
     assert "triage_min_trust" in example["analysis"], (
         "the P1 gate must be discoverable in the example config, not only in code"
+    )
+
+
+def test_every_config_block_is_mentioned_in_the_guide() -> None:
+    """A top-level block nobody documents is a knob only the code knows about.
+
+    `extractors` was exactly that: it exists on `Config`, it is read by
+    `RSSScraper`, and `data/config.example.json` already used its downstream
+    field (`content_extractor`) — while `docs/configuration.md` never mentioned
+    the block at all. A block may legitimately be absent from the *example*
+    (an empty dict is the default), but then the guide has to say so.
+
+    Only presence in the prose is asserted, not a dedicated heading: the guide is
+    organised by user-facing topic, and `corpus` / `analysis` / `research` /
+    `retrieval` are covered as one `Evidence Layer` section on purpose.
+    """
+    from src.models import Config
+
+    guide = _read(CONFIG_DOC).lower()
+    undocumented = sorted(
+        block for block in Config.model_fields if block.lower() not in guide
+    )
+    assert not undocumented, (
+        f"Config blocks never mentioned in docs/configuration.md: {undocumented}"
+    )
+
+
+def test_the_extractors_block_is_documented_as_optional() -> None:
+    """The guide must not imply the example config is missing a required block."""
+    guide = _read(CONFIG_DOC)
+    assert "favor_recall" in guide and "favor_precision" in guide, (
+        "the two extractor flags are configurable but undocumented"
+    )
+    section = guide.split("## Article Extractors", 1)
+    assert len(section) == 2, "the extractor section heading is gone"
+    body = section[1].split("\n## ", 1)[0]
+    assert "may be omitted" in body, (
+        "the guide never says the block is optional, so its absence from "
+        "data/config.example.json reads as a mistake"
     )
 
 
@@ -263,9 +314,15 @@ def _code_vocab() -> set[str]:
     Broad on purpose: it cannot tell a live symbol from one that only survives
     in a docstring, but it does reject a name that was never in the code at all
     — which is the mistake this guard was written for.
+
+    `periscope/` is included: it carries the topic-collection core and it is
+    where `PERISCOPE_COLLECT_DIR`, `PERISCOPE_REPORT_DIR` and
+    `PERISCOPE_BROWSER_PROFILE_DIR` are read, so leaving it out made three
+    genuinely real names look invented.
     """
     files = (
         list((REPO_ROOT / "src").rglob("*.py"))
+        + list((REPO_ROOT / "periscope").rglob("*.py"))
         + list((REPO_ROOT / "scripts").rglob("*.py"))
         + [REPO_ROOT / "src" / "web" / "static" / "index.html"]
     )
@@ -1061,7 +1118,11 @@ _ORCHESTRATOR_FLAGS = {"rm", "entrypoint", "build", "no-cache", "it", "detach", 
 _COMMAND_PATTERN = re.compile(
     r"(?:uv run )?(?:python (?:-m )?)?"
     r"(scripts/\w+\.py|periscope(?:\.[a-z_][a-z_0-9]*)+|periscope-[a-z-]+|periscope)"
-    r"(?![\w.-])"
+    # A directory is not a command: `.periscope-scratch/smoke` used to match as
+    # `periscope-scratch`, and then the *next* flag on the line (`--port`) was
+    # attributed to it, so a correct doc line failed as if it advertised a flag
+    # the program does not take.
+    r"(?![\w./-])"
 )
 
 
@@ -1329,16 +1390,48 @@ def test_every_env_var_the_code_reads_is_documented() -> None:
     the guide pointed at a variable .env.example did not carry.
     """
     read: set[str] = set()
-    for path in list((REPO_ROOT / "src").rglob("*.py")) + list((REPO_ROOT / "scripts").rglob("*.py")):
-        read.update(
-            re.findall(r'(?:getenv|environ\.get)\(\s*["\']([A-Z][A-Z0-9_]{2,})', _read(path))
-        )
+    # `periscope/` was missing from this scan, and that is exactly where the
+    # data-directory switch lives (`periscope/runtime/paths.py` reads
+    # PERISCOPE_DATA_DIR). The guard was green while the one variable most
+    # likely to matter to a user moving the corpus was undocumented.
+    for tree in ("src", "scripts", "periscope"):
+        for path in (REPO_ROOT / tree).rglob("*.py"):
+            read.update(
+                re.findall(r'(?:getenv|environ\.get)\(\s*["\']([A-Z][A-Z0-9_]{2,})', _read(path))
+            )
     documented = set(re.findall(
         r"^([A-Z][A-Z0-9_]+)=", _read(REPO_ROOT / ".env.example"), re.M
     )) | set(re.findall(r"`([A-Z][A-Z0-9_]{2,})`", _read(CONFIG_DOC)))
     # api_key_env / password_env style names are config fields, not fixed vars.
     undoc = sorted(read - documented - {"OPENAI_API_KEY"})
     assert not undoc, f"env vars read by the code but documented nowhere: {undoc}"
+
+
+def test_the_env_var_scan_sees_the_package_that_owns_the_data_switch() -> None:
+    """Bite proof for the widened scan: it must read `periscope/`, not just `src/`.
+
+    The guard used to walk only `src/` and `scripts/`, so it was green while
+    `PERISCOPE_DATA_DIR` — the one switch a user needs to move the corpus — went
+    undocumented. `periscope/runtime/paths.py` is where that list lives, so a
+    scan that misses `periscope/` cannot see any of them.
+    """
+    read: set[str] = set()
+    for tree in ("src", "scripts", "periscope"):
+        for path in (REPO_ROOT / tree).rglob("*.py"):
+            read.update(
+                re.findall(r'(?:getenv|environ\.get)\(\s*["\']([A-Z][A-Z0-9_]{2,})', _read(path))
+            )
+    for name in ("PERISCOPE_DATA_DIR", "PERISCOPE_COOKIE_DIR", "PERISCOPE_COLLECT_DIR"):
+        assert name in read, f"{name} is read by periscope/ but the scan cannot see it"
+
+    src_only: set[str] = set()
+    for path in (REPO_ROOT / "src").rglob("*.py"):
+        src_only.update(
+            re.findall(r'(?:getenv|environ\.get)\(\s*["\']([A-Z][A-Z0-9_]{2,})', _read(path))
+        )
+    assert "PERISCOPE_DATA_DIR" not in src_only, (
+        "if this ever holds, the example above no longer demonstrates the gap"
+    )
 
 
 # ---------------------------------------------- deployment + asset pack surfaces
@@ -1392,3 +1485,285 @@ def test_every_built_in_profile_is_listed_in_the_profile_guide() -> None:
     assert all(
         (REPO_ROOT / "profiles" / p / "enrichment.md").exists() for p in on_disk
     ), "a profile broke the documented layout, or the guide's wording needs the same care as this line"
+
+
+# --------------------------------------------------- the project tree in README
+def _tree_directories() -> set[str]:
+    """Directories the README's fenced tree claims exist, as repo-relative paths.
+
+    Resolved by indentation rather than by regex guesswork: a tree line's depth
+    is the number of four-character prefix groups before its `├──`/`└──`, so the
+    parent stack is what turns `collection/` under `periscope/` into
+    `periscope/collection/`. Prose is excluded on purpose -- it legitimately
+    says "the evidence kernel lives in `src/`", while a drawing is a claim.
+    """
+    tree = re.search(r"^```\nperiscope/\n(.*?)^```", _read(README), re.S | re.M)
+    assert tree, "the README no longer has a project-structure tree block"
+
+    found: set[str] = set()
+    stack: list[str] = []
+    for line in tree.group(1).splitlines():
+        match = re.match(r"^((?:\│   |    )*)(?:├──|└──) ([^\s#]+)", line)
+        if not match:
+            continue
+        depth = len(match.group(1)) // 4
+        raw = match.group(2)
+        del stack[depth:]
+        if not raw.endswith("/"):
+            # A leaf (`main.py`, `Dockerfile`) is a file, not a directory. It
+            # still pops the stack so the next sibling is not nested under it.
+            continue
+        stack.append(raw.rstrip("/"))
+        found.add("/".join(stack) + "/")
+    return found
+
+
+def _backticked_repo_paths() -> set[str]:
+    """`periscope/…/` and `src/…/` paths named in backticks anywhere in the README."""
+    return set(
+        re.findall(r"`((?:periscope|src)/[a-z_/]*[a-z_]/)`", _read(README))
+    )
+
+
+def test_the_readme_names_directories_that_exist() -> None:
+    """A documented directory that is not there is a map to nowhere.
+
+    This was live in two places at once: the README's capability table pointed
+    at `periscope/investigation/` and `periscope/collection/journal/`, and its
+    tree drew both. The real paths are `investigations/` and `evidence/`, and
+    `journal/` has never existed under `collection/`. Nothing caught it because
+    the docs guards check symbols, commands, flags, env vars and config
+    defaults -- every claim except the one a newcomer reads first.
+    """
+    documented = _tree_directories() | _backticked_repo_paths()
+    assert len(documented) >= 15, (
+        f"only {len(documented)} paths found; the check would pass vacuously"
+    )
+    missing = sorted(path for path in documented if not (REPO_ROOT / path).is_dir())
+    assert not missing, (
+        "the README names directories the repository does not have: "
+        f"{missing}\nreal siblings: "
+        f"{sorted(p.name + '/' for p in (REPO_ROOT / 'periscope').iterdir() if p.is_dir())}"
+    )
+
+
+def test_the_tree_guard_rejects_an_invented_directory() -> None:
+    """Bite proof: the same comparison, fed the exact path that was wrong."""
+    for invented in ("periscope/investigation/", "periscope/collection/journal/"):
+        documented = _tree_directories() | {invented}
+        missing = sorted(path for path in documented if not (REPO_ROOT / path).is_dir())
+        assert missing == [invented], (
+            f"the guard cannot tell a real directory from {invented}"
+        )
+
+
+def test_every_package_directory_is_in_the_tree() -> None:
+    """The reverse direction: a real package that nobody documented is invisible.
+
+    `periscope/operations/` (ingest, backfill, full-text fetch, artifact
+    sorting) was on disk and absent from the tree, so a reader had no way to
+    find the modules the maintenance commands actually run. Checking one
+    direction only catches a wrong drawing; this catches a missing one.
+    """
+    documented = _tree_directories()
+    on_disk = {
+        path.relative_to(REPO_ROOT).as_posix() + "/"
+        for path in (REPO_ROOT / "periscope").rglob("*")
+        if path.is_dir() and path.name != "__pycache__"
+    }
+    # Leaf packages are also reachable through their parent's comment, so a
+    # directory counts as documented if it or any ancestor is drawn.
+    undocumented = sorted(
+        path
+        for path in on_disk
+        if not any(path.startswith(seen) for seen in documented)
+    )
+    assert not undocumented, (
+        f"package directories exist but the README tree omits them: {undocumented}"
+    )
+
+
+# ------------------------------------- the platform acceptance matrix's evidence
+MATRIX = REPO_ROOT / "docs" / "platform-deep-collection-matrix.md"
+
+
+def _matrix_cited_modules() -> set[str]:
+    """Module paths the matrix cites, as written in the evidence column.
+
+    Most rows write `platforms/xhs.py` (relative to the package root) but the
+    Hacker News row writes the whole `periscope/collection/platforms/hackernews.py`.
+    Both are legitimate citations, so both forms are accepted and normalised to
+    the tail `platforms/<name>.py` before comparison.
+    """
+    found = re.findall(
+        r"`((?:periscope/collection/)?(?:platforms|crawling|strategies|transport|topics|search)/[a-z0-9_/]+\.py)`",
+        _read(MATRIX),
+    )
+    return {path.split("periscope/collection/")[-1] for path in found}
+
+
+def test_every_module_the_matrix_cites_exists() -> None:
+    """A renamed adapter turns a whole evidence column into a dead reference.
+
+    The matrix is the only place that records per-platform limits, partial
+    reasons and measured timings; nothing else repeats them. Renaming
+    `platforms/xhs.py` would leave thirteen rows pointing at a file that is gone,
+    and no existing guard would notice because the rows are prose.
+    """
+    cited = _matrix_cited_modules()
+    assert len(cited) >= 10, f"only {len(cited)} paths found; the check would be vacuous"
+    resolvable = [
+        path
+        for path in cited
+        if (REPO_ROOT / "periscope" / path).is_file()
+        or (REPO_ROOT / "periscope" / "collection" / path).is_file()
+    ]
+    missing = sorted(cited - set(resolvable))
+    assert not missing, (
+        f"the platform matrix cites modules that do not exist: {missing}"
+    )
+
+
+def test_the_matrix_covers_every_platform_adapter() -> None:
+    """Each adapter on disk must have a row, or its limits go unrecorded."""
+    adapters = {
+        path.stem
+        for path in (REPO_ROOT / "periscope" / "collection" / "platforms").glob("*.py")
+        if path.stem != "__init__"
+    }
+    # `browser` is the shared session helper the browser platforms build on, not
+    # a platform a user queries; `youtube` only supplies HTML parsing.
+    not_platforms = {"browser", "youtube"}
+    cited = {Path(path).stem for path in _matrix_cited_modules()}
+    uncovered = sorted(adapters - not_platforms - cited)
+    assert not uncovered, (
+        f"platform adapters with no row in the acceptance matrix: {uncovered}"
+    )
+
+
+def test_the_matrix_guards_reject_an_invented_adapter() -> None:
+    """Bite proof for both matrix checks: a ghost name must fail each comparison."""
+    cited = _matrix_cited_modules()
+    ghost = "platforms/notarealplatform.py"
+
+    # (1) the existence check
+    with_ghost = cited | {ghost}
+    missing = sorted(
+        path
+        for path in with_ghost
+        if not (REPO_ROOT / "periscope" / path).is_file()
+        and not (REPO_ROOT / "periscope" / "collection" / path).is_file()
+    )
+    assert missing == [ghost]
+
+    # (2) the coverage check, fed an adapter that has no row
+    adapters = {Path(path).stem for path in cited} | {"notarealplatform"}
+    uncovered = sorted(adapters - {"browser", "youtube"} - {Path(p).stem for p in cited})
+    assert uncovered == ["notarealplatform"]
+
+
+def test_a_platform_the_matrix_calls_unimplemented_is_flagged_in_the_readme() -> None:
+    """README's "12+ platforms" list must not read as equal capability.
+
+    The list is a capability claim per platform, and the matrix is the per-platform
+    truth. Kuaishou is named in both: the matrix says its detail and comment
+    collection are 未实现 and only search probing works, while the README listed it
+    in a section titled 深度采集 without a qualifier. A reader comparing the two
+    has to guess which one is wrong.
+
+    Only the *content* layers count. Every platform's matrix row records
+    "增量补采与历史版本未实现" — a capability the project does not have anywhere —
+    so keying off any occurrence of 未实现 would flag all twelve.
+    """
+    matrix = _read(MATRIX)
+    readme = _read(README)
+
+    def content_cells(row: str) -> list[str]:
+        """The 作者正文 / 评论 / 楼中楼 / 分页 columns of a matrix row."""
+        cells = [cell.strip() for cell in row.split("|")]
+        return cells[3:7]
+
+    unimplemented: list[str] = []
+    for line in matrix.splitlines():
+        if not line.startswith("| ") or "未实现" not in line:
+            continue
+        platform = line.split("|")[1].strip()
+        # Skip the header row and the anonymous-probe table, whose cells are
+        # measurements rather than capability claims.
+        if not content_cells(line) or len(content_cells(line)) < 4:
+            continue
+        hit = any("未实现" in cell for cell in content_cells(line))
+        if hit and platform not in unimplemented:
+            unimplemented.append(platform)
+
+    assert unimplemented, "the matrix no longer marks any content layer unimplemented"
+
+    promoted = [line for line in readme.splitlines() if line.startswith("- **")]
+    checked = 0
+    for platform in unimplemented:
+        if platform not in readme:
+            continue
+        bullet = next((b for b in promoted if platform in b), None)
+        if bullet is None:
+            continue
+        checked += 1
+        assert any(word in bullet for word in ("仅", "未实现", "尚未", "只做到")), (
+            f"README promotes {platform} without noting a limit: {bullet}"
+        )
+    assert checked, "no platform was cross-checked; this guard would pass vacuously"
+
+
+# ------------------------------------------------ MCP error codes in the guide
+def _documented_error_codes() -> set[str]:
+    """Codes named in the MCP guide's Error Codes table."""
+    guide = _read(MCP_DOC)
+    section = guide.split("## Error Codes", 1)
+    assert len(section) == 2, "the MCP guide no longer documents error codes"
+    body = section[1].split("\n## ", 1)[0]
+    return set(re.findall(r"^\| `(PS_[A-Z_]+)`", body, re.M))
+
+
+def _code_error_codes() -> set[str]:
+    """Every `PS_*` code the MCP package can actually produce."""
+    found: set[str] = set()
+    for path in (REPO_ROOT / "src" / "mcp").rglob("*.py"):
+        text = _read(path)
+        found.update(re.findall(r'code="(PS_[A-Z_]+)"', text))
+        found.update(re.findall(r'return "(PS_[A-Z_]+)"', text))
+        found.update(re.findall(r'"(PS_[A-Z_]+)",\s*\{', text))
+    return found
+
+
+def test_every_documented_mcp_error_code_exists_in_the_code() -> None:
+    """An agent branches on these codes; one that does not exist is a dead branch.
+
+    `PS_MISSING_API_KEY` was added because a missing key was reaching agents as
+    `PS_INTERNAL_ERROR`, and documenting it without a guard would let the next
+    rename leave the table pointing at nothing.
+    """
+    documented = _documented_error_codes()
+    assert len(documented) >= 5, f"only {len(documented)} codes parsed; the guard is vacuous"
+    real = _code_error_codes()
+    invented = sorted(documented - real)
+    assert not invented, f"the MCP guide documents codes the server never emits: {invented}"
+
+
+def test_the_missing_key_code_is_documented_where_agents_look() -> None:
+    """The specific regression: it must be in the table, not only in a comment."""
+    assert "PS_MISSING_API_KEY" in _documented_error_codes()
+
+
+def test_every_error_code_the_server_emits_is_documented() -> None:
+    """The reverse direction: a new code with no row is one an agent cannot read.
+
+    All 20 codes the MCP package can produce are in the table. Before this
+    guard, 13 of them were undocumented while the table listed 7 - an agent
+    branching on `PS_REPO_NOT_FOUND` had to guess, and a wrong guess in an
+    agent is a retry loop, not a question.
+    """
+    documented = _documented_error_codes()
+    real = _code_error_codes()
+    undocumented = sorted(real - documented)
+    assert not undocumented, (
+        f"the server emits codes the MCP guide never explains: {undocumented}"
+    )

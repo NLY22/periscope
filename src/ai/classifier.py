@@ -74,6 +74,13 @@ class ContentClassifier:
                 reason=result.reason,
             )
         except Exception as exc:
+            # A rejected key or an unreachable endpoint is not "this item is hard
+            # to classify" — falling back to the default profile hides the
+            # outage from the layer above and produces a run that looks fine.
+            from .analyzer import _is_fatal_ai_error
+
+            if _is_fatal_ai_error(exc):
+                raise
             fallback_id = (
                 self.profiles.default_profile
                 if candidate_ids is None
